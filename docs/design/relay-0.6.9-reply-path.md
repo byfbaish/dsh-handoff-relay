@@ -216,7 +216,11 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 ## 11 不做 / 未决
 
 - 不做：改宿主 API、动装机副本、publish/tag、自动回信、引第三方依赖；**既有 `relay.log` 行型本版一个字段不动**（`tool-deliver`／`注入身份`／`watch-warn-source`），回程信息只进三处：件内凭据段、`reply-index.jsonl`、新增行型 `reply-warn`（§9 第 6 条）；既有行**不加** `in-reply-to=` 尾字段，这条留到观察期后另议。
-- 未决（请拍）：①`depth` 上限 2 是否够；②`replyNotice=false` 的件放弃回程是否接受；③台账按 512 KiB 截半是否够（≈1,700 条）；④多实例下 `msgId` 只在各自 `stateDir` 内唯一，是否需要集中式台账（建议不要）。
+- **已定（项目总负责人 2026-11-25 07:0x 终审拍板，落码卡按这四条走，不必再问）**：
+  1. `depth` 上限 **2 不变**；`>2` 仍照投，只记 `reply-loop-guard why=depth`。
+  2. `replyNotice=false` 的件**放弃回程**可接受；但件尾文案必须改口——不再写「本件是单向投递，没有回程」，改为「**本件未带回程凭据，回信按地址投**」（`index.js:979` 现文案随 0.6.9 落码一起换，观察期内不动）。
+  3. 台账 **512 KiB 本轮不改**，靠失败安全（`unknown-in-reply-to`／`reply-target-unresolved` 照地址投）兜。
+  4. 集中式台账**不做**；多实例各自 `stateDir` 的已知限制写进 README 已知差异，不宣称跨实例回程。
 
 ## 12 工作量
 
