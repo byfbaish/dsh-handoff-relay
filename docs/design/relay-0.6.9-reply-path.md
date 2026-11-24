@@ -157,7 +157,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 
 | # | 输入件 | 期待日志行 | 通过条件 |
 | --- | --- | --- | --- |
-| ⓪ 同字节两次两个 id（**第 0 号判据**） | 同一份正文连投两次：先投 A、再投 B——**不同目标**（不同 `dir` ⇒ 不同 `uniqueKey`，dedupe 不拦）。构造参数写死：不改正文、不 sleep、不绕过 dedupe。**另**：同目标同字节再投一次（会被 dedupe 拦） | `注入身份 …` 两条，`msgId` 分别为 `…-<t36>`、不同的另一条；被拦那次只有既有 `去重跳过` 行，**无** `reply-warn`、无新台账行 | 三件同时断言：①两个 msg-id 不同、各自回件回原发件不串；②被 dedupe 拦的那次**无新台账行、无新 id**；③对它的回信仍指**第一条**投递（收件人只见过一件） |
+| ⓪ 同字节两次两个 id（**第 0 号判据**） | 同一份正文连投两次：先投 A、再投 B——**不同目标**（不同 `dir` ⇒ 不同 `uniqueKey`，dedupe 不拦）。构造参数写死：不改正文、不 sleep、不绕过 dedupe。**另**：同目标同字节再投一次（会被 dedupe 拦） | 两条投递各自的件内凭据段 `Relay-Msg-Id` 不同（取自注入文本，不是既有日志行）；被拦那次只有既有 `去重跳过` 行，**无** `reply-warn`、无新台账行 | 三件同时断言：①两个 msg-id 不同、各自回件回原发件不串；②被 dedupe 拦的那次**无新台账行、无新 id**；③对它的回信仍指**第一条**投递（收件人只见过一件） |
 | ① 命中回程 | 父件已投（台账有该 msgId）；子件 `In-Reply-To: <msgId>`，`To:` **故意写错目标**；子件落 `to-group` 且正文**带有效 @**（否则先被闸拒＝假失败） | 只断言新增行型：`reply-warn reason=target-override … target=<最终目标会话 id>`（`注入身份` 行保持 0.6.8 原样，**不加** `in-reply-to=`） | 子件投到**父件发件会话**，件内地址被忽略，`depth=1`；`target=` 与台账原发件会话 id 逐字相同（V2） |
 | ② 未命中 | 子件 `In-Reply-To: deadbeef` | `reply-warn reason=unknown-in-reply-to in-reply-to=deadbeef` | 按地址照投、原文未动、`rejected.json` 未新增 |
 | ③ 地址与台账冲突 | 台账该 id 属 A，子件地址写 B | `reason=target-override … declared=B actual=A target=<A 的会话 id>` | 投给 A；行可核验，且**每次都落**（不冲突时也落） |
