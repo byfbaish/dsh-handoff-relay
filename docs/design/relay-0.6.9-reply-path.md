@@ -90,7 +90,7 @@ msgId    = `${base}-${seq}`        // seq = 该 base 在台账里已出现的次
 1. 解析件内 `In-Reply-To:`（宽松：大小写不敏感、全角冒号、取首个 token、多行取第一行）。
 2. 查台账取 `from`：
    - 命中 → 目标 = `from`；先按 `from.sessionId` 现解析，解不到再按 `from.address` 走地址解析；`depth = 父 depth + 1`。
-   - 命中但与件内地址冲突 → **台账优先**，记 `WARN reply-target-override in-reply-to=<id> declared=<件内地址> actual=<台账身份>`（可核验行）。
+   - 命中但与件内地址冲突 → **台账优先**，记 `WARN reply-target-override in-reply-to=<id> declared=<件内地址> actual=<台账身份> target=<改道后目标会话 id>`（V2：命中 id 与改道后目标会话 id 在同一行给出，可与台账原发件的会话 id 逐字比对；只写「已改道」不算证据）。
    - 未命中 → 按地址投，记 `WARN unknown-in-reply-to in-reply-to=<token>`。
    - 命中但两侧都解不出 → 记 `WARN reply-target-unresolved msgId=<id>`，降级按地址投。
 3. 防环守卫（只记不拒，见 §2.5）在**投递之后**判定，日志行带 `outcome`。
@@ -105,12 +105,16 @@ msgId    = `${base}-${seq}`        // seq = 该 base 在台账里已出现的次
 
 ### 2.6 `resolveReplyTo()` 的洞（Q5）
 
-- 现状：投主身的件没有 `Reply-To:` 行（`:925` `return ''`），因为插件拿不到「来源群」。
-- 回程落地后**不再需要地址**：`Reply-To` 统一写 `relay:<msgId>`，与目标类型无关；地址只在「按地址投」时用。
-- 旧函数保留供降级路径，`:919` 注释随之改写；**旧件没有该行时行为与 0.6.8 完全一致**（不补写、不反推、不猜）。
+- 现状：投主身的件没有 `Reply-To:` 行（`:925` `return ''`），因为插件拿不到「来源群」。**这是既有事实，不是漏写**：它是回程链路里唯一一个「发件人地址不可解析」的形态，改它等于改约定，所以本节把期望写死。
+- 0.6.9 的明确期望（三条，逐条可核）：
+  1. 投主身的件，提示段块内**有** `Reply-To: relay:<msgId>`——值只由 `msgId` 决定，与目标类型无关；
+  2. `resolveReplyTo()` **本身不改**，对主身地址仍返回空串（`:925`），现状空串样本原样保留作为基线断言（V6），只在「按地址降级」时才用它的返回值；
+  3. 回件命中主身件的 `msgId` ⇒ 目标 = 台账里那次投递的会话，**不靠任何地址**；地址侧解不出只影响降级路径，不影响命中路径。
+- 旧件（0.6.8 及以前、无凭据）**行为与 0.6.8 完全一致**：不补写、不反推、不猜，回件一律 `unknown-in-reply-to`。
 
 ## 3 不改宿主坦白段（Q6 及边界）
 
+- **回程成不成，取决于对方模型肯不肯抄那个 id。** relay 能做的是：件内把 `Relay-Msg-Id` 摆成可直接复制的形态、`relay_deliver` 参数加 `inReplyTo`、查不到就 WARN。做不到的是「强制模型回信时带上」。因此验收只能验到「带上了就改道」「没带就照旧投」，**不能验「模型一定带」**；本稿任何地方都不写成「这样就堵住了」。
 - 回程成立的前提是「件真的被读到、且收件方愿意写 `In-Reply-To`」；**被投递闸拒掉的件不存在回程**，台账只记 `outcome=rejected:<code>`、不记 `from/to`。
 - A 类外部目录（`C:\dsh-relay\wakeup|signals\workbuddy|doubao`）与本机分身直写的手写件：**没有 `msgId`，不可被回**。它们进现有 `no-exec-agent-id` 观测通道，不新造码；若回件 `In-Reply-To` 指向不存在的 id，落 `unknown-in-reply-to`，与 `no-exec-agent-id` 并列、不混算。
 - 不新增宿主调用、不 patch 宿主、不读宿主内部字段（`sessionIdOfExec()` `:2212` 的取法不变）。
@@ -125,11 +129,12 @@ msgId    = `${base}-${seq}`        // seq = 该 base 在台账里已出现的次
 | `reply-loop-guard` | `depth>2` 或同 id 已回过 | `… reason=reply-loop-guard why=depth|replied msgId=<id>` |
 | `reply-index-write-failed` | 台账写失败 | `… reason=reply-index-write-failed err=<code>` |
 
-## 5 判据（`[mock]` 八组：输入／期待日志行／通过条件）
+## 5 判据（`[mock]` 十一组 ⓪–⑩：输入／期待日志行／通过条件）
 
 | # | 输入件 | 期待日志行 | 通过条件 |
 | --- | --- | --- | --- |
-| ① 命中回程 | 父件已投（台账有 `…-1`）；子件 `In-Reply-To: …-1`，`To:` **故意写错目标** | `注入身份 … in-reply-to=…-1` | 子件投到**父件发件会话**，件内地址被忽略，`depth=1` |
+| ⓪ 同字节两次两个 id（**第 0 号判据**） | 同一份正文连投两次：先投 A、再投 B（同一目标同字节重投会被现有 dedupe 拦，见注） | `注入身份 …` 两条，`msgId` 分别 `…-1`、`…-2` | 两个 msg-id 不同；对 `…-1`／`…-2` 各投一次回件，分别回到 A、B，不串 |
+| ① 命中回程 | 父件已投（台账有 `…-1`）；子件 `In-Reply-To: …-1`，`To:` **故意写错目标** | `注入身份 … in-reply-to=…-1` ＋ `reason=reply-target-override … target=<目标会话 id>` | 子件投到**父件发件会话**，件内地址被忽略，`depth=1`；`target=` 与台账原发件会话 id 逐字相同（V2） |
 | ② 未命中 | 子件 `In-Reply-To: deadbeef` | `reason=unknown-in-reply-to in-reply-to=deadbeef` | 按地址照投、原文未动、`rejected.json` 未新增 |
 | ③ 地址与台账冲突 | 台账 `…-1` 属 A，子件地址写 B | `reason=reply-target-override declared=B actual=A` | 投给 A；冲突行可核验 |
 | ④ 环守卫 | ①连回三次；②同 `…-1` 第二次回 | `reason=reply-loop-guard why=depth` / `why=replied` | 两件仍投、各只有一行守卫日志 |
@@ -137,6 +142,10 @@ msgId    = `${base}-${seq}`        // seq = 该 base 在台账里已出现的次
 | ⑥ 手写件无 msg-id | A 类目录手写件；再对它回件 | `reason=no-exec-agent-id`；回件 `unknown-in-reply-to` | 手写件不可被回；两码并列不混算 |
 | ⑦ 迁移期旧件 | 台账为空时投新件 | `注入身份 …` | 新件带 `…-1`；旧件（无凭据）行为与 0.6.8 同 |
 | ⑧ 回滚读旧数据 | 换回 0.6.8 包后读同一 watch 目录 | — | 旧版不读 `reply-index.jsonl`；提示段整块被 `stripRelayNotice` 剥掉，`hash8`／`cleanBody` 与 0.6.8 一致，无报错 |
+| ⑨ 未投件不笔录（V7） | 取样里故意塞 1 件会被 `@` 闸拒的件（沿用 `relay.log:1265-1272` 四件 `NO_MENTION` 的形态） | 该件只有 `watch-reject … NO_MENTION` ＋ `rejected.json` 新增 | `reply-index.jsonl` **零**该件记录；无 `msgId`，对它的任何 `In-Reply-To` 落 `unknown-in-reply-to` |
+| ⑩ 老件零变化（V5） | 无 `In-Reply-To`、无凭据的件 | 与 0.6.8 逐行相同 | 248 全回归通过；提示段新块被剥后 `cleanBody`／`hash8` 与 0.6.8 一致 |
+
+> 注（写清可构造性，避免判据立不住）：同**目标**、同字节的第二次投递会被现有 dedupe 先拦（`deduped=true`，不注入、不写台账），因此「连投两次两个 id」的可构造形态是**同内容、不同目标**（不同 `dir` ⇒ 不同 `uniqueKey`）。若硬要同目标同字节再投一次，正确期望是「无新台账行、无新 `msgId`，回程仍指第一条」——dedupe 与本稿不互吃。这条与项目总负责人的第 0 号判据同义，只是把构造条件写死。
 
 `[static]`：行号在交件 HEAD 命中；`git diff --stat` 只含 `index.js` 新函数区＋`index.test.mjs`＋`package.json` version＋两份文档；`grep -n "followup\|inject\|steer" index.js` 与 `b9cb072` 同（证明未改宿主调用）。
 
@@ -160,17 +169,40 @@ msgId    = `${base}-${seq}`        // seq = 该 base 在台账里已出现的次
 - 因此回程强制改目标**不构成越权**：改了也只是把件投回「那次投递的发件方」，与 0.6.8「来源不可自证」口径一致——**来源仍靠件内 `From:` 自觉，回程不提升任何可信度**；
 - 伪造 `In-Reply-To` 的后果是「把件投给某个真实存在的发件方」，比按自由地址投**收窄**了可达面，不是扩大。
 
-## 9 与 0.6.8 观察期的关系
+## 9 范围与约束（硬，落码卡必须原样抄）
+
+1. **`relay.log` 行格式冻结到观察期结束（`2026-11-28 05:13`，起点 `relay.log:1223` `2026-11-24T21:13:54.607Z`）。** 本版**不得**在既有行里加字段、不得改既有字段含义，包括 `tool-deliver`／`注入身份`／`watch-warn-source` 三类行；理由是 0.6.8 报表口径已冻结，换格式会让同一份日志前后段不可比。
+2. **`msgId` 只进两处**：①提示段块内的 `Relay-Msg-Id`／`Reply-To: relay:<msgId>`／`Relay-Depth`（件内凭据，随件走）；②台账 `reply-index.jsonl`。**不写进 `relay.log`**，直到观察期结束后的版本再议。
+3. **台账落 `stateDir`**（`relayStateDir()` `index.js:313` ＝ `profileRootDir()/dsh-handoff-relay`），文件名 `reply-index.jsonl`，上限 `REPLY_INDEX_MAX_BYTES = 512 KiB`、按行边界截半，写法对齐 `appendSourceWarn()` `:1120`；**不得**写到 watch 目录、仓库或 `AI-writer` 下（0.6.8 staging 教训）。
+4. 观察期内**不落码**、不开实现分支、不碰装机副本、不 push、不 publish/tag；本稿只等拍板。
+5. 观察期结束后若要动 `relay.log`，须在落码卡写明「报表按版本分段」，并先拿到项目总负责人对分段的书面口径。
+
+## 10 与 0.6.8 观察期的关系
 
 - 不改 0.6.8 任何判据、码表、拒投行为、观察期口径；本稿要等观察期数据（≥72h、≥20 件）与主人拍板后才可能落码。
 - 新增字段只在 0.6.9：`source-warn.jsonl` 允许新增 `inReplyTo`／`depth` 两字段（向前兼容，旧版读时忽略未知字段）。
 
-## 10 不做 / 未决
+## 11 不做 / 未决
 
-- 不做：改宿主 API、动装机副本、publish/tag、自动回信、引第三方依赖、改 `relay.log` 既有行格式（只加 `in-reply-to=` 尾字段）。
+- 不做：改宿主 API、动装机副本、publish/tag、自动回信、引第三方依赖；**`relay.log` 本版完全不动**（观察期冻结，见 §9），`in-reply-to=` 尾字段留到观察期后的版本再说。
 - 未决（请拍）：①`depth` 上限 2 是否够；②`replyNotice=false` 的件放弃回程是否接受；③台账按 512 KiB 截半是否够（≈1,700 条）；④`seq` 撞号在多实例场景下不保证，是否需要集中式台账（建议不要）。
 
-## 11 工作量
+## 12 工作量
 
 - 分支：本稿 `docs/relay-0.6.9-design`；落码另开 `feat/relay-0.6.9-reply-path`。
-- 预估：`index.js` +150/−25；新函数 5 个（`computeMsgId`、`createReplyIndex`、`parseInReplyTo`、`resolveReplyTarget`、`judgeReplyGuard`）；改动调用点 4 处（`buildIdentityHead`／`buildRelayNotice`／`deliver`／`buildRelayToolFile`）；测试 +8 组。
+- 预估：`index.js` +150/−25；新函数 5 个（`computeMsgId`、`createReplyIndex`、`parseInReplyTo`、`resolveReplyTarget`、`judgeReplyGuard`）；改动调用点 4 处（`buildIdentityHead`／`buildRelayNotice`／`deliver`／`buildRelayToolFile`）；测试 +11 组（⓪–⑩）。
+
+## 13 QA 清单 V1–V8 对照表（终审用：一眼看哪条没答）
+
+| # | QA 要求（`qa-review-069-replyround-20261125.md` §二） | 本稿落点 | 证据形式 |
+| --- | --- | --- | --- |
+| V1 | msg-id 每次投递唯一，同字节连投两次得两个 id，两条都能被 `In-Reply-To` 各自改道 | §2.2（`base`＋`seq`）＋ §5 ⓪（并写明「同目标同字节会被 dedupe 先拦」的构造条件） | `[mock]` ⓪：两条 `msgId` 不同、各自命中回原发件 |
+| V2 | 回程命中可观测：日志同时给「命中 id」与「改道后目标会话 id」，能与原发件会话逐字比对 | §2.4 步 2（`reply-target-override … actual=<身份> target=<目标会话 id>`）＋ §5 ① | 日志行原文＋台账行 `from.sessionId` 逐字比对 |
+| V3 | 未知 id 只 WARN、照地址投，不动手 | §2.4 未命中分支（`unknown-in-reply-to`）＋ §5 ② | `[mock]` ②：投递仍发生、`rejected.json` 未新增 |
+| V4 | 环要能造出来：同 id 二次回、链深 3 各一条，落在 `reply-loop-guard` 且仍投；**`depth` 必须有字段** | §2.1 凭据含 `Relay-Depth`（回件自带深度，`In-Reply-To` 只一层不够）＋ §2.5 ＋ §5 ④ | `[mock]` ④：`why=depth`／`why=replied` 各一行、两件仍投 |
+| V5 | 老件零变化：无 `In-Reply-To` 的件与 0.6.8 逐行一致（248 回归） | §2.6 第三条 ＋ §6 ＋ §5 ⑩ | 248 全回归＋`cleanBody`／`hash8` 与 0.6.8 一致 |
+| V6 | 主身件：写清期望（地址／msg-id／照旧空着），并把「现状空串」留作基线样本 | §2.6（三条明确期望：块内给 `relay:<msgId>`、`resolveReplyTo()` 不改仍返回空串、命中路径不靠地址）＋ §5 ⑤ | `[mock]` ⑤：新件有 `Reply-To: relay:<id>`；旧函数空串断言保留 |
+| V7 | 未投递件不得进回程记录：故意塞 1 件会被闸拒的件，台账必须零该件 | §2.3 写入时机（只记 `outcome=rejected:<code>`、不写 `from/to`）＋ §3 ＋ §5 ⑨ | `[mock]` ⑨：`reply-index.jsonl` 无该件；`relay.log:1265-1272` 形态可复用 |
+| V8 | 改道只能落到台账里该 id 的原发件人，头里地址不参与；伪造 id 走 `unknown-in-reply-to` 照投 | §8（回程不是身份认证）＋ §2.4（台账优先、地址只在降级时用）＋ §5 ①③ | `[mock]` ③：地址写 B、台账属 A ⇒ 投 A，日志 `declared=B actual=A target=A` |
+
+- 另：QA §三的两句坦白已拆开写进 §0 第 1 条与 §3 第一条（「取决于模型肯不肯抄 id」「主身件空串是既有事实不是漏漏写」）；QA §四的成本项写进 §9 约束第 1／2 条（`relay.log` 冻结、`msgId` 不进日志）。
