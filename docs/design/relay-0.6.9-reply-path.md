@@ -72,7 +72,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 
 - **id 不再从台账计数推导**（D2 的根因正是这个）：台账按行截半会淘汰老行，`seq` 若从「已出现次数」推，截半后就回落成 1，与历史上已投出的 `…-1` 撞号，回信会指向旧那次投递。改成「投递时刻」后，截半／重启／回滚三种扰动都不影响 id 生成——台账只负责「查目标」，不再参与「分 id」。
 - 唯一性边界（写明，不假装更强）：同一 `stateDir` 单进程内单调；跨 `stateDir`／多实例不共享（沿用 §2.3 的已知限制）。时钟回拨叠加同 base 同毫秒的极端碰撞由「写入前查台账避让」兜住；台账若被人工删除，这层兜底失效，此时按 §2.4 第 4 步失败安全处理（不改道、照地址投、记 WARN）。
-- **可核对**：台账行同时有 `at` 与 `msgId`，`msgId` 尾段必须等于 `t36(at)`，可逐行复算；这不是「可复算生成」，是「可核对一致」，别写成前者。
+- **可核对**（分两支写死，避免自相矛盾）：①常态（无后缀）——`msgId` 尾段必须等于 `t36(台账行.at)`；②顺延（`-2`／`-3`…）——尾段去掉最后的 `-<n>` 后必须等于 `t36(at)`，且同一 `base` 下完整 `msgId` 不得重复。核对脚本按「先按尾段匹配 `^[0-9a-z]+(-[0-9]+)?$` 拆两段」实现；这是「可核对一致」，不是「可复算生成」，别写成前者。
 - **同目标同字节重投不会产生第二个 id**——这是既有语义，不是本稿新增：`dedupeVerdict()` `index.js:555-575` 的主判据是 `contentHash`，同目录同字节、表里有摘要且内容一致即判重，**与 30 秒窗口无关**；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「表里没存摘要的旧条目」生效。所以第 0 号判据的构造必须换目录（§5 ⓪），不能靠「等 30 秒再投」。
 - 与 `hash8` 分工不同，不得混用：`hash8` 是**幂等键**（同内容同目标 ⇒ 同值，用于去重）；`msgId` 是**投递锚点**（同内容不同次投递 ⇒ 不同值，用于回程）。
 
@@ -105,8 +105,12 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
    - 命中 id 但该行不是 delivered 或缺 `from`（理论上不出现，出现即数据损坏）⇒ 当未命中处理，记 `reason=reply-target-unresolved msgId=<id>`。
    - 未命中 ⇒ 按地址投原目标，记 `reason=unknown-in-reply-to in-reply-to=<token>`（V3：只观察，不动手）。
 4. **失败安全**（裁定第 1 条的口径）：命中但 id 与地址都解不出 ⇒ 记 `reason=reply-target-unresolved msgId=<id>`，**不改道**、照地址投。
-5. **改道后对最终目标重新过既有 `@` 闸**（D5）：闸函数与 0.6.8 同源（`checkMentionForRoom()`，调用点 `:1778`），判定房间取**最终目标的房间**；不通过 ⇒ `rejectNoMention(...)` 且**不写台账**。回程不是免检通路。
-6. **每次改道都落一行**（不只冲突时）：`WARN target-override in-reply-to=<id> declared=<件内地址> actual=<台账身份> target=<最终目标会话 id>`。`declared` 与 `actual` 相同时也落，用来回答「这条为什么没投给该 watch 原定目标」。
+5. **改道后对最终目标重新过既有 `@` 闸**（D5）：闸函数与 0.6.8 同源（`checkMentionForRoom()`，调用点 `:1778`），**房间名取最终目标解析出的房间**（先按 `from.sessionId` 现解析取 `title`／房间，取不到再按 `from.address`）；三种情形写死：
+   - 解析到房间（群目标）⇒ 用它重判，不通过 ⇒ `rejectNoMention(...)`，且**不写台账**；
+   - 最终目标是主身／私聊（解析不到房间）⇒ 按 0.6.8 既有规则处理：该通道本就不需要 @，闸不适用，**不是**「跳过闸」的新机制；
+   - 原通道需要 @、但最终目标解析不出房间 ⇒ **失败安全**：不改道、照原通道目标投、记 `reply-warn reason=reply-target-unresolved msgId=<id> room=unresolved`。
+   回程不是免检通路。
+6. **每次改道都落一行**（不只冲突时）：`reply-warn reason=target-override in-reply-to=<id> declared=<件内地址> actual=<台账身份> target=<最终目标会话 id>`。`declared` 与 `actual` 相同时也落，用来回答「这条为什么没投给该 watch 原定目标」。
 7. 防环守卫在投递之后判定（§2.5），日志带 `why=depth|replied`。
 8. 注入成功后写台账行（`outcome=delivered`）。
 
@@ -153,9 +157,9 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 
 | # | 输入件 | 期待日志行 | 通过条件 |
 | --- | --- | --- | --- |
-| ⓪ 同字节两次两个 id（**第 0 号判据**） | 同一份正文连投两次：先投 A、再投 B——**不同目标**（不同 `dir` ⇒ 不同 `uniqueKey`，dedupe 不拦）。构造参数写死：不改正文、不 sleep、不绕过 dedupe | `注入身份 …` 两条，`msgId` 分别为 `…-<t36>`、不同的另一条 | 两个 msg-id 不同；对两条各投一次回件，分别回到 A、B，不串 |
-| ① 命中回程 | 父件已投（台账有该 msgId）；子件 `In-Reply-To: <msgId>`，`To:` **故意写错目标**；子件落 `to-group` 且正文**带有效 @**（否则先被闸拒＝假失败） | `注入身份 … in-reply-to=<id>` ＋ `reason=target-override … target=<最终目标会话 id>` | 子件投到**父件发件会话**，件内地址被忽略，`depth=1`；`target=` 与台账原发件会话 id 逐字相同（V2） |
-| ② 未命中 | 子件 `In-Reply-To: deadbeef` | `reason=unknown-in-reply-to in-reply-to=deadbeef` | 按地址照投、原文未动、`rejected.json` 未新增 |
+| ⓪ 同字节两次两个 id（**第 0 号判据**） | 同一份正文连投两次：先投 A、再投 B——**不同目标**（不同 `dir` ⇒ 不同 `uniqueKey`，dedupe 不拦）。构造参数写死：不改正文、不 sleep、不绕过 dedupe。**另**：同目标同字节再投一次（会被 dedupe 拦） | `注入身份 …` 两条，`msgId` 分别为 `…-<t36>`、不同的另一条；被拦那次只有既有 `去重跳过` 行，**无** `reply-warn`、无新台账行 | 三件同时断言：①两个 msg-id 不同、各自回件回原发件不串；②被 dedupe 拦的那次**无新台账行、无新 id**；③对它的回信仍指**第一条**投递（收件人只见过一件） |
+| ① 命中回程 | 父件已投（台账有该 msgId）；子件 `In-Reply-To: <msgId>`，`To:` **故意写错目标**；子件落 `to-group` 且正文**带有效 @**（否则先被闸拒＝假失败） | 只断言新增行型：`reply-warn reason=target-override … target=<最终目标会话 id>`（`注入身份` 行保持 0.6.8 原样，**不加** `in-reply-to=`） | 子件投到**父件发件会话**，件内地址被忽略，`depth=1`；`target=` 与台账原发件会话 id 逐字相同（V2） |
+| ② 未命中 | 子件 `In-Reply-To: deadbeef` | `reply-warn reason=unknown-in-reply-to in-reply-to=deadbeef` | 按地址照投、原文未动、`rejected.json` 未新增 |
 | ③ 地址与台账冲突 | 台账该 id 属 A，子件地址写 B | `reason=target-override … declared=B actual=A target=<A 的会话 id>` | 投给 A；行可核验，且**每次都落**（不冲突时也落） |
 | ④ 环守卫（含伪造 depth） | ①连回三次；②同 id 第二次回；③第三层回件**自写 `Relay-Depth: 0`** | `reason=reply-loop-guard why=depth` / `why=replied` | 三件仍投；伪造 `Relay-Depth: 0` 的第三层**仍**落 `why=depth`（判定只认台账父行） |
 | ⑤ 主身件 | 投 `<B>@主身` 的件 | — | 件内 `Reply-To: relay:<msgId>` 存在（不再空）；`resolveReplyTo()` 旧路径仍返回空串（兼容断言） |
@@ -167,7 +171,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 | ⑪ 对被拒件的 id 回信（D3） | 一件被 `@` 闸拒的件，拿它提示段里的 msgId（若有）回信 | `reason=unknown-in-reply-to` | 台账无该记录 ⇒ 落未命中分支；照地址投、不抛错、不改道 |
 | ⑫ 截半／重启后 id 不复用（D2） | 让台账从 512 KiB 截半淘汰某 base 的行；同内容（不同目标）再投一次；再重启进程投一次 | `注入身份 …` | 新 id 与历史上任何 id 都不同；旧 id 的回件仍只命中旧行（若已被淘汰则 `unknown-in-reply-to`，绝不指向新投递） |
 
-> 注 1（第 0 号判据的可构造性，写死参数）：同**目标**同字节的第二次投递会被既有 dedupe 拦，且**与 30 秒窗口无关**——`dedupeVerdict()` `index.js:555-575` 主判据是 `contentHash`，表里有摘要且内容一致即判重；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「没存摘要的旧条目」生效。所以可构造形态是「同内容、不同目标」（不同 `dir` ⇒ 不同 `uniqueKey`），不 sleep、不改正文、不绕过 dedupe，既有去重语义零改动。同目标同字节再投的正确期望是「无新台账行、无新 `msgId`、回程仍指第一条」。
+> 注 1（第 0 号判据的可构造性，写死参数）：同**目标**同字节的第二次投递会被既有 dedupe 拦，且**与 30 秒窗口无关**——`dedupeVerdict()` `index.js:555-575` 主判据是 `contentHash`，表里有摘要且内容一致即判重；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「没存摘要的旧条目」生效。**「同内容、不同目标」是本判据唯一合法构造口**（不 sleep、不改正文、不绕过 dedupe，既有去重语义零改动）；同目标同字节重投的正确期望是「无新台账行、无新 id、回程仍指第一条」，且 id 的唯一性**不依赖 dedupe 分支是否存在**。
 > 注 2（失败安全）：上表任何一行，只要「id 查不到 / 数据损坏 / 截半淘汰」，一律走 `unknown-in-reply-to` 或 `reply-target-unresolved` ＋照地址投，**不得**因回程解析失败而拒投或抛错。
 
 `[static]`：行号在交件 HEAD 命中；`git diff --stat` 只含 `index.js` 新函数区＋`index.test.mjs`＋`package.json` version＋两份文档；`grep -n "followup\|inject\|steer" index.js` 与 `b9cb072` 同（证明未改宿主调用）。
@@ -199,6 +203,10 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 3. **台账落 `stateDir`**（`relayStateDir()` `index.js:313` ＝ `profileRootDir()/dsh-handoff-relay`），文件名 `reply-index.jsonl`，上限 `REPLY_INDEX_MAX_BYTES = 512 KiB`、按行边界截半，写法对齐 `appendSourceWarn()` `:1120`；**不得**写到 watch 目录、仓库或 `AI-writer` 下（0.6.8 staging 教训）。
 4. **0.6.9 落码不早于观察期结束（`2026-11-28 05:13`）。** 观察期内不开实现分支、不碰装机副本、不 push、不 publish/tag；本稿只等拍板。
 5. 唯一可提前的路径：主身要求提前时，须同时满足 ①项目总负责人给出书面「报表按版本分段」口径（哪一段用哪套字段）②落码卡写明分段点与重算方式。二者缺一不提前；不允许「先加字段再说」。
+6. **`reply-warn` 行型（项目总负责人 07:0x 批准，三条硬条件，落码卡必须原样抄）**：
+   1. 既有 `tool-deliver`／`注入身份`／`watch-warn-source` **一个字段都不许动、值域也不许扩**；
+   2. `reply-warn` 自带可核字段：`reason`、`msgId`、改道前后目标（`declared`／`actual`／`target`）；落 `relay.log`（`stateDir` 内，复用既有上限 `MAX_LOG_BYTES = 256 KiB` 与截半逻辑），**不另建文件**；
+   3. 报表分段口径：以「**首次出现 `reply-warn` 的行号**」为界，界前＝0.6.8 纯观察段、界后＝0.6.9 段，四指标分别算、**不合并**。常态下观察期日志不会出现该行（落码不早于 §9 第 4 条），此条只是「万一提前落码」的兜底，不为此加任何机制。
 
 ## 10 与 0.6.8 观察期的关系
 
@@ -207,7 +215,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 
 ## 11 不做 / 未决
 
-- 不做：改宿主 API、动装机副本、publish/tag、自动回信、引第三方依赖；**`relay.log` 本版完全不动**（观察期冻结，见 §9），`in-reply-to=` 尾字段留到观察期后的版本再说。
+- 不做：改宿主 API、动装机副本、publish/tag、自动回信、引第三方依赖；**既有 `relay.log` 行型本版一个字段不动**（`tool-deliver`／`注入身份`／`watch-warn-source`），回程信息只进三处：件内凭据段、`reply-index.jsonl`、新增行型 `reply-warn`（§9 第 6 条）；既有行**不加** `in-reply-to=` 尾字段，这条留到观察期后另议。
 - 未决（请拍）：①`depth` 上限 2 是否够；②`replyNotice=false` 的件放弃回程是否接受；③台账按 512 KiB 截半是否够（≈1,700 条）；④多实例下 `msgId` 只在各自 `stateDir` 内唯一，是否需要集中式台账（建议不要）。
 
 ## 12 工作量
