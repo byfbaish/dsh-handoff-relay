@@ -85,7 +85,8 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 - **可核对**（分两支写死，避免自相矛盾）：①常态（无后缀）——`msgId` 尾段必须等于 `t36(台账行.at)`；②顺延（`-2`／`-3`…）——尾段去掉最后的 `-<n>` 后必须等于 `t36(at)`，且同一 `base` 下完整 `msgId` 不得重复。核对脚本按「先按尾段匹配 `^[0-9a-z]+(-[0-9]+)?$` 拆两段」实现；这是「可核对一致」，不是「可复算生成」，别写成前者。
 - **同目标同字节重投不会产生第二个 id**——这是既有语义，不是本稿新增：`dedupeVerdict()` `index.js:555-575` 的主判据是 `contentHash`，同目录同字节、表里有摘要且内容一致即判重，**与 30 秒窗口无关**；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「表里没存摘要的旧条目」生效。所以第 0 号判据的构造必须换目录（§5 ⓪），不能靠「等 30 秒再投」。
 - 与 `hash8` 分工不同，不得混用：`hash8` 是**幂等键**（同内容同目标 ⇒ 同值，用于去重）；`msgId` 是**投递锚点**（同内容不同次投递 ⇒ 不同值，用于回程）。
-- **人读短号** `shortId = relay-<YYYYMMDD>-<4 位序号>`（本地日期；序号取「当日台账可见最大序号＋1」，写入前避让已存在值）。它是**人读辅助**，不是第二锚点：唯一性不承诺（截半后当日计数可能回落），因此**短号只用于查找，查到 ≠ 命中**——按短号查到唯一一条才改道，查到 0 条或多条都走失败安全（§2.4 第 3 步、§4 `ambiguous-short-id`）。回程判定永远以 `msgId` 为准。
+- **人读短号** `shortId = relay-<YYYYMMDD>-<4 位序号>`（本地日期）。序号来源**不是台账行数**，而是独立计数器文件 `reply-seq.json`（落 `stateDir`，`{"date":"2026-11-25","n":42}`，读改写原子替换、每次投递 `.n++`，日期变了从 1 起）——台账会被 512 KiB 截半淘汰老行，`seq` 若从「当日已有行数＋1」推，截半后计数回落就会给出重复短号（QA 07:0x 指出的 D2 同一机制）。计数器文件与台账**生命周期解耦**：台账清空、截半、回滚都不影响它；计数器丢了（人工删除）才可能重号，故写入前仍**避让台账内已存在的短号**（撞则继续顺延并记 `reason=short-id-collision`）。
+  仍不把短号当锚点：**短号只用于查找，查到 ≠ 命中**——唯一一条才改道，0 条或多条都走失败安全（§2.4 第 3 步、§4 `ambiguous-short-id`）。回程判定永远以 `msgId` 为准。
 
 ### 2.3 台账 `reply-index.jsonl`
 
@@ -162,8 +163,9 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 | `reply-loop-guard` | `depth>2` 或同 id 已回过 | `reply-warn reason=reply-loop-guard why=depth|replied msgId=<id>` |
 | `reply-index-write-failed` | 台账写失败 | `reply-warn reason=reply-index-write-failed err=<code>` |
 | `ambiguous-short-id` | 按 `Relay-Short-Id` 查到 0 条或多条 | `reply-warn reason=ambiguous-short-id short-id=<id> hits=<n>` |
+| `short-id-collision` | 计数器给出短号但台账里已有同值（计数器丢/回滚），已顺延 | `reply-warn reason=short-id-collision short-id=<id> bumped=<new-id>` |
 
-- 这五条是**新增行型**，不改 `tool-deliver`／`注入身份`／`watch-warn-source` 的既有字段与含义；`@` 闸拒绝仍走 0.6.8 既有行，不在这里重复。
+- 这六条是**新增行型**，不改 `tool-deliver`／`注入身份`／`watch-warn-source` 的既有字段与含义；`@` 闸拒绝仍走 0.6.8 既有行，不在这里重复。
 - 报表侧影响：0.6.8 观察期报表只认既有行型，新增行型出现即分段（落码卡写明分段点，见 §9 第 1 条）。
 
 ## 5 判据（`[mock]` 十四组 ⓪–⑬：输入／期待日志行／通过条件）
@@ -183,7 +185,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 | ⑩ 老件零变化（V5） | 无 `In-Reply-To`、无凭据的件 | 与 0.6.8 逐行相同 | 248 全回归通过；提示段新块被剥后 `cleanBody`／`hash8` 与 0.6.8 一致 |
 | ⑪ 对被拒件的 id 回信（D3） | 一件被 `@` 闸拒的件，拿它提示段里的 msgId（若有）回信 | `reason=unknown-in-reply-to` | 台账无该记录 ⇒ 落未命中分支；照地址投、不抛错、不改道 |
 | ⑫ 截半／重启后 id 不复用（D2） | 让台账从 512 KiB 截半淘汰某 base 的行；同内容（不同目标）再投一次；再重启进程投一次 | `注入身份 …` | 新 id 与历史上任何 id 都不同；旧 id 的回件仍只命中旧行（若已被淘汰则 `unknown-in-reply-to`，绝不指向新投递） |
-| ⑬ 短号可查且不越权（主身 11-25 新增） | ①用 `Relay-Short-Id` 唯一命中回信；②手改台账造出两条同 `shortId`，再按短号回信；③短号查 0 条 | ①`reason=target-override … target=<会话 id>`；②③`reason=ambiguous-short-id short-id=<id> hits=<0|2>` | ①改道成功；②③**不改道**、按地址投、不抛错；全程没有任何路径把短号当身份凭据 |
+| ⑬ 短号可查且不越权（主身 11-25 新增） | ①用 `Relay-Short-Id` 唯一命中回信；②手改台账造出两条同 `shortId`，再按短号回信；③短号查 0 条 | ①`reason=target-override … target=<会话 id>`；②③`reason=ambiguous-short-id short-id=<id> hits=<0|2>` | ①改道成功；②③**不改道**、按地址投、不抛错；③三条硬断言逐条成立：(a) 短号回信最终投给的会话 id **等于**该台账行的 `from`（命中同一行，不是"某条同短号的行"）；(b) `reply-index.jsonl` 全表扫描 `shortId` 值**互不相同**（含计数器跳号、冲突顺延后）；(c) `shortId` → `msgId` → 回查 `shortId` 三向一致，反查不到或多于一条即该用例失败 |
 
 > 注 1（第 0 号判据的可构造性，写死参数）：同**目标**同字节的第二次投递会被既有 dedupe 拦，且**与 30 秒窗口无关**——`dedupeVerdict()` `index.js:555-575` 主判据是 `contentHash`，表里有摘要且内容一致即判重；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「没存摘要的旧条目」生效。**「同内容、不同目标」是本判据唯一合法构造口**（不 sleep、不改正文、不绕过 dedupe，既有去重语义零改动）；同目标同字节重投的正确期望是「无新台账行、无新 id、回程仍指第一条」，且 id 的唯一性**不依赖 dedupe 分支是否存在**。
 > 注 2（失败安全）：上表任何一行，只要「id 查不到 / 数据损坏 / 截半淘汰」，一律走 `unknown-in-reply-to` 或 `reply-target-unresolved` ＋照地址投，**不得**因回程解析失败而拒投或抛错。
@@ -210,12 +212,13 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 - 台账命中的只是**投递记录**（`msgId` → 当时发件会话），不是发信人身份证明；
 - 因此回程强制改目标**不构成越权**：改了也只是把件投回「那次投递的发件方」，与 0.6.8「来源不可自证」口径一致——**来源仍靠件内 `From:` 自觉，回程不提升任何可信度**；
 - 伪造 `In-Reply-To` 的后果是「把件投给某个真实存在的发件方」，比按自由地址投**收窄**了可达面，不是扩大。
+- 短号同理：`Relay-Short-Id` 只是台账行的**人读别名**，它与 `Reply-To`／`In-Reply-To` 一样**不作身份认证**——知道短号只能证明「知道某次投递发生过」，不能证明「你就是那次投递的发件方」。
 
 ## 9 范围与约束（硬，落码卡必须原样抄）
 
 1. **`relay.log` 的既有行型冻结**：观察期内（到 `2026-11-28 05:13`，起点 `relay.log:1223` `2026-11-24T21:13:54.607Z`）任何人不得改动它；0.6.9 落码时观察期已结束，允许**新增行型**（`reply-warn …`），但**不得**改动既有行型（`tool-deliver`／`注入身份`／`watch-warn-source`）的字段与含义。理由：0.6.8 报表按现行行型解析，改既有行会让前后段不可比；新增行型只需「报表按出现版本分段」，由落码卡写明。
 2. **`msgId` 只进两处**：①提示段块内的 `Relay-Msg-Id`／`Reply-To: relay:<msgId>`／`Relay-Depth`（件内凭据，随件走）；②台账 `reply-index.jsonl`。**不写进 `relay.log` 的既有行**；回程 WARN 走新增行型 `reply-warn reason=… msgId=… target=…`（与 §4 码表一一对应），不塞进 `watch-warn-source`。
-3. **台账落 `stateDir`**（`relayStateDir()` `index.js:313` ＝ `profileRootDir()/dsh-handoff-relay`），文件名 `reply-index.jsonl`，上限 `REPLY_INDEX_MAX_BYTES = 512 KiB`、按行边界截半，写法对齐 `appendSourceWarn()` `:1120`；**不得**写到 watch 目录、仓库或 `AI-writer` 下（0.6.8 staging 教训）。
+3. **台账落 `stateDir`**（`relayStateDir()` `index.js:313` ＝ `profileRootDir()/dsh-handoff-relay`），文件名 `reply-index.jsonl`，上限 `REPLY_INDEX_MAX_BYTES = 512 KiB`、按行边界截半，写法对齐 `appendSourceWarn()` `:1120`；**不得**写到 watch 目录、仓库或 `AI-writer` 下（0.6.8 staging 教训）。 短号计数器 `reply-seq.json` 同落 `stateDir`（见 §2.2），与台账分开、生命周期解耦。
 4. **0.6.9 落码不早于观察期结束（`2026-11-28 05:13`）。** 观察期内不开实现分支、不碰装机副本、不 push、不 publish/tag；本稿只等拍板。
 5. 唯一可提前的路径：主身要求提前时，须同时满足 ①项目总负责人给出书面「报表按版本分段」口径（哪一段用哪套字段）②落码卡写明分段点与重算方式。二者缺一不提前；不允许「先加字段再说」。
 6. **`reply-warn` 行型（项目总负责人 07:0x 批准，三条硬条件，落码卡必须原样抄）**：
