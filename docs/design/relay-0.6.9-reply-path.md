@@ -86,8 +86,8 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 - **同目标同字节重投不会产生第二个 id**——这是既有语义，不是本稿新增：`dedupeVerdict()` `index.js:555-575` 的主判据是 `contentHash`，同目录同字节、表里有摘要且内容一致即判重，**与 30 秒窗口无关**；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「表里没存摘要的旧条目」生效。所以第 0 号判据的构造必须换目录（§5 ⓪），不能靠「等 30 秒再投」。
 - 与 `hash8` 分工不同，不得混用：`hash8` 是**幂等键**（同内容同目标 ⇒ 同值，用于去重）；`msgId` 是**投递锚点**（同内容不同次投递 ⇒ 不同值，用于回程）。
 - **人读短号** `shortId = relay-<YYYYMMDD>-<msgId 尾段>`，即日期 + 与该条 `msgId` 完全相同的尾段（`t36(deliveredAtMs)`，同毫秒冲突时同 `msgId` 一起顺延 `-2`）。例：`msgId = 9f2c1a3b40-m1x2y3z` ⇒ `shortId = relay-20261125-m1x2y3z`。
-  唯一性**不依赖台账规模，也不依赖任何额外文件**：它直接继承 `msgId` 的生成时钟（§2.2 上一段），台账截半、清空、计数器文件在不在都影响不到它。**不设 `reply-seq.json` 一类的自增计数器**——自增一旦与「台账存量」或「某文件是否还在」耦合，就会出现 QA 指出的情形：计数器丢失 + 当日旧行被截半淘汰 ⇒ 短号重号且查表唯一命中 ⇒ 回程改到**错的人**（D2 同族，比断回程更坏）。唯一残余风险是系统时钟回拨到与某历史投递同一毫秒，此时写入前**避让台账内已存在短号**（撞则同 `msgId` 一起顺延并记 `reason=short-id-collision`）。
-  仍不把短号当锚点：**短号只用于查找，查到 ≠ 命中**——唯一一条才改道，0 条或多条都走失败安全（§2.4 第 3 步、§4 `ambiguous-short-id`）。回程判定永远以 `msgId` 为准。回程判定永远以 `msgId` 为准。
+  唯一性**不依赖台账规模，也不依赖任何额外文件**：它直接继承 `msgId` 的生成时钟（§2.2 上一段），台账截半、清空、计数器文件在不在都影响不到它。**不设 `reply-seq.json` 一类的自增计数器**——自增一旦与「台账存量」或「某文件是否还在」耦合，就会出现 QA 指出的情形：计数器丢失 + 当日旧行被截半淘汰 ⇒ 短号重号且查表唯一命中 ⇒ 回程改到**错的人**（D2 同族，比断回程更坏）。唯一残余风险是系统时钟回拨到与某历史投递同一毫秒，此时写入前**避让台账内已存在短号**（撞则同 `msgId` 一起顺延并记 `reason=short-id-collision`）。同毫秒内两件若仍落到同一短号（顺延失败，或台账已淘汰那两行），按短号回信**必**落 `ambiguous-short-id`、失败安全不改道——这是设计上接受的兜底，不加判据。
+  仍不把短号当锚点：**短号只用于查找，查到 ≠ 命中**——唯一一条才改道，0 条或多条都走失败安全（§2.4 第 3 步、§4 `ambiguous-short-id`）。回程判定永远以 `msgId` 为准；`msgId` 与短号同时出现时**以 `msgId` 为准**，短号只作兜底指代（两种写法并列时落码方不得自行选择优先级）。
 
 ### 2.3 台账 `reply-index.jsonl`
 
@@ -115,7 +115,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 2. **解析 `In-Reply-To`**：宽松匹配（大小写不敏感、全角冒号、取首个 token、多行取首行）。
 3. **查台账，只认 `outcome=delivered` 且 `from` 完整**（D3）：
    - 命中（`msgId` 全等）⇒ 目标 = 台账里的 `from`；先按 `from.sessionId` 现解析，解不到再按 `from.address` 走地址解析；`depth = 父行 depth + 1`。
-   - **按短号命中**：`In-Reply-To` 写成 `Relay-Short-Id`（或 `relay:<shortId>`）时按 `shortId` 查；**唯一一条**才按该行走（与 msgId 命中同规则）；查到 0 条或多条 ⇒ 走失败安全，记 `reply-warn reason=ambiguous-short-id short-id=<id> hits=<n>`。
+   - **按短号命中**：`In-Reply-To` 写成 `Relay-Short-Id`（或 `relay:<shortId>`，两者等价：`relay:` 前缀只剥一次，短号本身不再带 `relay:`）时按 `shortId` 查；**唯一一条**才按该行走（与 msgId 命中同规则）；查到 0 条或多条 ⇒ 走失败安全，记 `reply-warn reason=ambiguous-short-id short-id=<id> hits=<n>`。
    - 命中 id 但该行不是 delivered 或缺 `from`（理论上不出现，出现即数据损坏）⇒ 当未命中处理，记 `reason=reply-target-unresolved msgId=<id>`。
    - 未命中 ⇒ 按地址投原目标，记 `reason=unknown-in-reply-to in-reply-to=<token>`（V3：只观察，不动手）。
 4. **失败安全**（裁定第 1 条的口径）：命中但 id 与地址都解不出 ⇒ 记 `reason=reply-target-unresolved msgId=<id>`，**不改道**、照地址投。
@@ -186,7 +186,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 | ⑩ 老件零变化（V5） | 无 `In-Reply-To`、无凭据的件 | 与 0.6.8 逐行相同 | 248 全回归通过；提示段新块被剥后 `cleanBody`／`hash8` 与 0.6.8 一致 |
 | ⑪ 对被拒件的 id 回信（D3） | 一件被 `@` 闸拒的件，拿它提示段里的 msgId（若有）回信 | `reason=unknown-in-reply-to` | 台账无该记录 ⇒ 落未命中分支；照地址投、不抛错、不改道 |
 | ⑫ 截半／重启后 id 不复用（D2） | 让台账从 512 KiB 截半淘汰某 base 的行；同内容（不同目标）再投一次；再重启进程投一次 | `注入身份 …` | 新 id 与历史上任何 id 都不同；旧 id 的回件仍只命中旧行（若已被淘汰则 `unknown-in-reply-to`，绝不指向新投递） |
-| ⑬ 短号可查且不越权（主身 11-25 新增） | ①用 `Relay-Short-Id` 唯一命中回信；②手改台账造出两条同 `shortId`，再按短号回信；③短号查 0 条 | ①`reason=target-override … target=<会话 id>`；②③`reason=ambiguous-short-id short-id=<id> hits=<0|2>` | ①改道成功；②③**不改道**、按地址投、不抛错；③三条硬断言逐条成立：(a) 短号回信最终投给的会话 id **等于**该台账行的 `from`（命中同一行，不是"某条同短号的行"）；(b) `reply-index.jsonl` 全表扫描 `shortId` 值**互不相同**（含计数器跳号、冲突顺延后）；(c) `shortId` → `msgId` → 回查 `shortId` 三向一致，反查不到或多于一条即该用例失败；(d) **短号生成零状态**：先投一件拿到 S0，随即删除/清空 `reply-index.jsonl`（A 案下本就没有 `reply-seq.json`，若将来有人加了计数器，也一并删掉），再对两个不同目标各投一件 ⇒ 两个新短号互不相同、都 ≠ S0、不抛错、不需要重建任何文件（证明短号只吃 `msgId` 时钟，不吃台账规模也不吃任何状态文件） |
+| ⑬ 短号可查且不越权（主身 11-25 新增） | ①用 `Relay-Short-Id` 唯一命中回信；②手改台账造出两条同 `shortId`，再按短号回信；③短号查 0 条 | ①`reason=target-override … target=<会话 id>`；②③`reason=ambiguous-short-id short-id=<id> hits=<0|2>` | ①改道成功；②③**不改道**、按地址投、不抛错；③三条硬断言逐条成立：(a) 短号回信最终投给的会话 id **等于**该台账行的 `from`（命中同一行，不是"某条同短号的行"）；(b) `reply-index.jsonl` 全表扫描 `shortId` 值**互不相同**（含时钟回拨顺延后）；(c) `shortId` → `msgId` → 回查 `shortId` 三向一致，反查不到或多于一条即该用例失败；(d) **短号生成零状态**：先投一件拿到 S0，随即删除/清空 `reply-index.jsonl`（A 案下本就没有 `reply-seq.json`，若将来有人加了计数器，也一并删掉），再对两个不同目标各投一件 ⇒ 两个新短号互不相同、都 ≠ S0、不抛错、不需要重建任何文件（证明短号只吃 `msgId` 时钟，不吃台账规模也不吃任何状态文件） |
 
 > 注 1（第 0 号判据的可构造性，写死参数）：同**目标**同字节的第二次投递会被既有 dedupe 拦，且**与 30 秒窗口无关**——`dedupeVerdict()` `index.js:555-575` 主判据是 `contentHash`，表里有摘要且内容一致即判重；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「没存摘要的旧条目」生效。**「同内容、不同目标」是本判据唯一合法构造口**（不 sleep、不改正文、不绕过 dedupe，既有去重语义零改动）；同目标同字节重投的正确期望是「无新台账行、无新 id、回程仍指第一条」，且 id 的唯一性**不依赖 dedupe 分支是否存在**。
 > 注 2（失败安全）：上表任何一行，只要「id 查不到 / 数据损坏 / 截半淘汰」，一律走 `unknown-in-reply-to` 或 `reply-target-unresolved` ＋照地址投，**不得**因回程解析失败而拒投或抛错。
@@ -205,7 +205,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 - 一句话：**换回 0.6.8 包即可**，不需要删任何文件；`reply-index.jsonl`／`source-warn.jsonl` 留着不影响旧版（旧版不读）。
 - 为什么不报错：凭据在提示段块内，旧版 `stripRelayNotice()` 整块剥离（`:911-914`），件头仍是 `From:`／`To:` 两行，`IDENTITY_LINE_RE`（`:982`）不变 ⇒ 正文、`hash8`、dedupe 与 0.6.8 一致。
 - 代价：回滚期间新件不带回程凭据，回件一律 `unknown-in-reply-to`。
-- **已知缺口（不是遗漏，本稿明确不改）**：`resolveReplyTo()` 对主身目标仍返回空串（函数体 index.js:908-916，非群地址走 `:912` `return ''`）——投给主身的件**没有地址型 `Reply-To`**，只有 `relay:<msgId>`；因此主身件只能靠台账命中回程，地址降级路径对它不可用。本稿不动该函数（§2.6），把它当既有缺陷记录在案：将来若要修，属改约定，须单独立项。
+- **已知缺口（不是遗漏，本稿明确不改）**：`resolveReplyTo()` 对主身目标仍返回空串。定位用命令，不用裸行号：`grep -n "export function resolveReplyTo" index.js` → `:908` 是函数定义；`:912` 是 `return ''`；`:928` 是 `SELF_ADDRESSED_NOTICE`——投给主身的件**没有地址型 `Reply-To`**，只有 `relay:<msgId>`；因此主身件只能靠台账命中回程，地址降级路径对它不可用。本稿不动该函数（§2.6），把它当既有缺陷记录在案：将来若要修，属改约定，须单独立项。
 
 ## 8 回程不是身份认证（必读）
 
