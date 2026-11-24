@@ -43,13 +43,23 @@
 
 ```
 <!-- relay-notice begin -->
-Relay-Msg-Id: 9f2c1a3b40-1
-Reply-To: relay:9f2c1a3b40-1（回信请带 In-Reply-To 用 relay_deliver 投该地址）
+Relay-Msg-Id: 9f2c1a3b40-m1x2y3z
+Relay-Short-Id: relay-20261125-0042
+Reply-To: relay:9f2c1a3b40-m1x2y3z（回信请带 In-Reply-To 用 relay_deliver 投该地址）
 Relay-Depth: 0
 提示：这条消息是发给你自己的（同一会话）。          ← 0.6.6 自指提示，位置不变
-本件由 relay 投递。本件是单向投递，没有回程；回信必须另投一次。
+本件由 relay 投递。回信请把上面的 Relay-Msg-Id 原样抄进 In-Reply-To，不要改大小写；也可用 Relay-Short-Id 指代。
 <!-- relay-notice end -->
 ```
+
+`replyNotice=false`（关掉提示段）的件没有这段，件尾只有一句改口后的文案（`index.js:979` 随落码一起换）：
+
+```
+本件未带回程凭据，回信按地址投。
+```
+
+- **动作句写死**（主身 11-25 要求，逐字）：`把上面的 Relay-Msg-Id 原样抄进 In-Reply-To，不要改大小写`——12 位 hash 靠模型照抄，抄错一位就丢回程，所以把「照抄」和「不改大小写」都写进句子里，别指望模型自觉。
+- **短号是给人看的**：`Relay-Short-Id: relay-<YYYYMMDD>-<4 位序号>`（如 `relay-20261125-0042`），台账两键都可查（§2.3）。**回程判定以 `msgId` 为准**；短号只作查找便利，查到多条即视为不确定，走失败安全（§2.4、§4 `ambiguous-short-id`），不猜。
 
 理由（三条，都可核）：
 1. **回滚安全**：旧版 `stripRelayNotice()` 会把整块剥掉（`:911-914`），回滚后那些行不会以正文形式出现，`hash8`／`cleanBody` 与旧版一致；若放件头，旧版只认 `From:/To:`（`:982`），其余头行会残留进正文、污染 dedupe。
@@ -75,13 +85,14 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 - **可核对**（分两支写死，避免自相矛盾）：①常态（无后缀）——`msgId` 尾段必须等于 `t36(台账行.at)`；②顺延（`-2`／`-3`…）——尾段去掉最后的 `-<n>` 后必须等于 `t36(at)`，且同一 `base` 下完整 `msgId` 不得重复。核对脚本按「先按尾段匹配 `^[0-9a-z]+(-[0-9]+)?$` 拆两段」实现；这是「可核对一致」，不是「可复算生成」，别写成前者。
 - **同目标同字节重投不会产生第二个 id**——这是既有语义，不是本稿新增：`dedupeVerdict()` `index.js:555-575` 的主判据是 `contentHash`，同目录同字节、表里有摘要且内容一致即判重，**与 30 秒窗口无关**；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「表里没存摘要的旧条目」生效。所以第 0 号判据的构造必须换目录（§5 ⓪），不能靠「等 30 秒再投」。
 - 与 `hash8` 分工不同，不得混用：`hash8` 是**幂等键**（同内容同目标 ⇒ 同值，用于去重）；`msgId` 是**投递锚点**（同内容不同次投递 ⇒ 不同值，用于回程）。
+- **人读短号** `shortId = relay-<YYYYMMDD>-<4 位序号>`（本地日期；序号取「当日台账可见最大序号＋1」，写入前避让已存在值）。它是**人读辅助**，不是第二锚点：唯一性不承诺（截半后当日计数可能回落），因此**短号只用于查找，查到 ≠ 命中**——按短号查到唯一一条才改道，查到 0 条或多条都走失败安全（§2.4 第 3 步、§4 `ambiguous-short-id`）。回程判定永远以 `msgId` 为准。
 
 ### 2.3 台账 `reply-index.jsonl`
 
 字段（一行一条，append-only）：
 
 ```json
-{"at":"2026-11-25T13:00:00.000Z","msgId":"9f2c1a3b40-m1x2y3z","base":"9f2c1a3b40",
+{"at":"2026-11-25T13:00:00.000Z","msgId":"9f2c1a3b40-m1x2y3z","shortId":"relay-20261125-0042","base":"9f2c1a3b40",
  "dirKey":"…","relName":"relay-9f2c…md","channel":"tool|file","depth":0,
  "from":{"sessionId":"session-…","address":"DSH 插件组:QA","botName":"QA"},
  "to":{"sessionId":"session-…","address":"DSH 插件组:developer"},
@@ -101,7 +112,8 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 1. **既有去重先跑**（`:1577` `dedupeVerdict`）：同内容同目录照旧跳过——回程不改变去重语义。
 2. **解析 `In-Reply-To`**：宽松匹配（大小写不敏感、全角冒号、取首个 token、多行取首行）。
 3. **查台账，只认 `outcome=delivered` 且 `from` 完整**（D3）：
-   - 命中 ⇒ 目标 = 台账里的 `from`；先按 `from.sessionId` 现解析，解不到再按 `from.address` 走地址解析；`depth = 父行 depth + 1`。
+   - 命中（`msgId` 全等）⇒ 目标 = 台账里的 `from`；先按 `from.sessionId` 现解析，解不到再按 `from.address` 走地址解析；`depth = 父行 depth + 1`。
+   - **按短号命中**：`In-Reply-To` 写成 `Relay-Short-Id`（或 `relay:<shortId>`）时按 `shortId` 查；**唯一一条**才按该行走（与 msgId 命中同规则）；查到 0 条或多条 ⇒ 走失败安全，记 `reply-warn reason=ambiguous-short-id short-id=<id> hits=<n>`。
    - 命中 id 但该行不是 delivered 或缺 `from`（理论上不出现，出现即数据损坏）⇒ 当未命中处理，记 `reason=reply-target-unresolved msgId=<id>`。
    - 未命中 ⇒ 按地址投原目标，记 `reason=unknown-in-reply-to in-reply-to=<token>`（V3：只观察，不动手）。
 4. **失败安全**（裁定第 1 条的口径）：命中但 id 与地址都解不出 ⇒ 记 `reason=reply-target-unresolved msgId=<id>`，**不改道**、照地址投。
@@ -149,11 +161,12 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 | `reply-target-unresolved` | 命中但 id 与地址都解不出 | `reply-warn reason=reply-target-unresolved msgId=<id>` |
 | `reply-loop-guard` | `depth>2` 或同 id 已回过 | `reply-warn reason=reply-loop-guard why=depth|replied msgId=<id>` |
 | `reply-index-write-failed` | 台账写失败 | `reply-warn reason=reply-index-write-failed err=<code>` |
+| `ambiguous-short-id` | 按 `Relay-Short-Id` 查到 0 条或多条 | `reply-warn reason=ambiguous-short-id short-id=<id> hits=<n>` |
 
 - 这五条是**新增行型**，不改 `tool-deliver`／`注入身份`／`watch-warn-source` 的既有字段与含义；`@` 闸拒绝仍走 0.6.8 既有行，不在这里重复。
 - 报表侧影响：0.6.8 观察期报表只认既有行型，新增行型出现即分段（落码卡写明分段点，见 §9 第 1 条）。
 
-## 5 判据（`[mock]` 十三组 ⓪–⑫：输入／期待日志行／通过条件）
+## 5 判据（`[mock]` 十四组 ⓪–⑬：输入／期待日志行／通过条件）
 
 | # | 输入件 | 期待日志行 | 通过条件 |
 | --- | --- | --- | --- |
@@ -170,6 +183,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 | ⑩ 老件零变化（V5） | 无 `In-Reply-To`、无凭据的件 | 与 0.6.8 逐行相同 | 248 全回归通过；提示段新块被剥后 `cleanBody`／`hash8` 与 0.6.8 一致 |
 | ⑪ 对被拒件的 id 回信（D3） | 一件被 `@` 闸拒的件，拿它提示段里的 msgId（若有）回信 | `reason=unknown-in-reply-to` | 台账无该记录 ⇒ 落未命中分支；照地址投、不抛错、不改道 |
 | ⑫ 截半／重启后 id 不复用（D2） | 让台账从 512 KiB 截半淘汰某 base 的行；同内容（不同目标）再投一次；再重启进程投一次 | `注入身份 …` | 新 id 与历史上任何 id 都不同；旧 id 的回件仍只命中旧行（若已被淘汰则 `unknown-in-reply-to`，绝不指向新投递） |
+| ⑬ 短号可查且不越权（主身 11-25 新增） | ①用 `Relay-Short-Id` 唯一命中回信；②手改台账造出两条同 `shortId`，再按短号回信；③短号查 0 条 | ①`reason=target-override … target=<会话 id>`；②③`reason=ambiguous-short-id short-id=<id> hits=<0|2>` | ①改道成功；②③**不改道**、按地址投、不抛错；全程没有任何路径把短号当身份凭据 |
 
 > 注 1（第 0 号判据的可构造性，写死参数）：同**目标**同字节的第二次投递会被既有 dedupe 拦，且**与 30 秒窗口无关**——`dedupeVerdict()` `index.js:555-575` 主判据是 `contentHash`，表里有摘要且内容一致即判重；`:563` 的 `DEDUPE_WINDOW_MS`（`:37`＝30000）只对「没存摘要的旧条目」生效。**「同内容、不同目标」是本判据唯一合法构造口**（不 sleep、不改正文、不绕过 dedupe，既有去重语义零改动）；同目标同字节重投的正确期望是「无新台账行、无新 id、回程仍指第一条」，且 id 的唯一性**不依赖 dedupe 分支是否存在**。
 > 注 2（失败安全）：上表任何一行，只要「id 查不到 / 数据损坏 / 截半淘汰」，一律走 `unknown-in-reply-to` 或 `reply-target-unresolved` ＋照地址投，**不得**因回程解析失败而拒投或抛错。
@@ -188,6 +202,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 - 一句话：**换回 0.6.8 包即可**，不需要删任何文件；`reply-index.jsonl`／`source-warn.jsonl` 留着不影响旧版（旧版不读）。
 - 为什么不报错：凭据在提示段块内，旧版 `stripRelayNotice()` 整块剥离（`:911-914`），件头仍是 `From:`／`To:` 两行，`IDENTITY_LINE_RE`（`:982`）不变 ⇒ 正文、`hash8`、dedupe 与 0.6.8 一致。
 - 代价：回滚期间新件不带回程凭据，回件一律 `unknown-in-reply-to`。
+- **已知缺口（不是遗漏，本稿明确不改）**：`resolveReplyTo()` 对主身目标仍返回空串（`:925`）——投给主身的件**没有地址型 `Reply-To`**，只有 `relay:<msgId>`；因此主身件只能靠台账命中回程，地址降级路径对它不可用。本稿不动该函数（§2.6），把它当既有缺陷记录在案：将来若要修，属改约定，须单独立项。
 
 ## 8 回程不是身份认证（必读）
 
@@ -207,6 +222,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
    1. 既有 `tool-deliver`／`注入身份`／`watch-warn-source` **一个字段都不许动、值域也不许扩**；
    2. `reply-warn` 自带可核字段：`reason`、`msgId`、改道前后目标（`declared`／`actual`／`target`）；落 `relay.log`（`stateDir` 内，复用既有上限 `MAX_LOG_BYTES = 256 KiB` 与截半逻辑），**不另建文件**；
    3. 报表分段口径：以「**首次出现 `reply-warn` 的行号**」为界，界前＝0.6.8 纯观察段、界后＝0.6.9 段，四指标分别算、**不合并**。常态下观察期日志不会出现该行（落码不早于 §9 第 4 条），此条只是「万一提前落码」的兜底，不为此加任何机制。
+7. **回程覆盖率的分母**：`replyNotice=false` 的件**单独计数**，从「可回程件」分母里剔除，否则覆盖率被这些本来就无可回凭据的件稀释（主身 11-25 要求）。报表至少两列：`可回程件`／`replyNotice=false 件`。
 
 ## 10 与 0.6.8 观察期的关系
 
@@ -225,7 +241,7 @@ msgId = `${base}-${t36(deliveredAtMs)}`      // t36 = Date.now().toString(36)
 ## 12 工作量
 
 - 分支：本稿 `docs/relay-0.6.9-design`；落码另开 `feat/relay-0.6.9-reply-path`。
-- 预估：`index.js` +150/−25；新函数 5 个（`computeMsgId`、`createReplyIndex`、`parseInReplyTo`、`resolveReplyTarget`、`judgeReplyGuard`）；改动调用点 4 处（`buildIdentityHead`／`buildRelayNotice`／`deliver`／`buildRelayToolFile`）；测试 +13 组（⓪–⑫）。
+- 预估：`index.js` +165/−25；新函数 6 个（`computeMsgId`、`computeShortId`、`createReplyIndex`、`parseInReplyTo`、`resolveReplyTarget`、`judgeReplyGuard`）；改动调用点 4 处（`buildIdentityHead`／`buildRelayNotice`／`deliver`／`buildRelayToolFile`）；测试 +14 组（⓪–⑬）。
 
 ## 13 QA 清单 V1–V8 对照表（终审用：一眼看哪条没答）
 
