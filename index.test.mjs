@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, scheduleStartupRescans, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler } from './index.js';
+import { apply, scheduleStartupRescans, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
 import { describeSourceBySession } from './identity.js';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -4724,11 +4724,12 @@ for (const d of [dirA, dirB, dirC, dirD1, dirD2, dirE, ...extraDirs]) {
   const missExec = { agent: { id: 'session-ffff9999-0000' } };
   const miss = await sHandler({ target: '大肥鱼@主身', subject: 'S4', body: '@QA 查不到来源的一件' }, missExec);
   const s4Text = miss.ok ? fs.readFileSync(miss.delivered, 'utf8') : '';
-  check('S4 exec 有 id 但两张表都查不到 ⇒ From: UNKNOWN、主身目标不写 Reply-To、留 NOT_IN_STATE 日志、不抛错', () => {
+  check('S4 exec 有 id 但两张表都查不到 ⇒ From: UNKNOWN、主身目标不写地址型 Reply-To、留 NOT_IN_STATE 日志、不抛错', () => {
     assert.equal(miss.ok, true, JSON.stringify(miss));
     assert.ok(/^From: UNKNOWN$/m.test(s4Text), `来源查不到必须写 UNKNOWN：${s4Text.slice(0, 160)}`);
     assert.equal(s4Text.includes('from-role-should-lose'), false, '不得回填 fromRole（错标他人）');
-    assert.equal(/^Reply-To:/m.test(s4Text), false, '主身目标解析不出回执地址 ⇒ 整行不写');
+    assert.equal(/^Reply-To: [^r]/m.test(s4Text), false, '主身目标解析不出回执地址 ⇒ 不得写地址型 Reply-To');
+    assert.ok(/^Reply-To: relay:\S+/m.test(s4Text), `0.6.9 主身件也必须带 relay:<msgId> 凭据：${s4Text.slice(-260)}`);
     assert.ok(sLog().includes('tool-from fallback reason=NOT_IN_STATE'), `应留回退日志：${sLog().slice(-300)}`);
   });
 
@@ -4740,11 +4741,11 @@ for (const d of [dirA, dirB, dirC, dirD1, dirD2, dirE, ...extraDirs]) {
   check('S5 有 exec 时 From/Reply-To 同时正确；配置 fromRole 不得压过 exec；hash8 与 0.6.4 同参同值', () => {
     assert.equal(fromMain.ok, true, JSON.stringify(fromMain));
     assert.ok(s5Main.includes('From: 主管家 · 主身'), `主身来源写错：${s5Main.slice(0, 160)}`);
-    assert.ok(/^Reply-To: .*主管家@主身（回信请用 relay_deliver/m.test(s5Main), `主身 Reply-To 写错：${s5Main.slice(0, 260)}`);
+    assert.ok(/^Reply-To: relay:[0-9a-f]{6,}-[0-9a-z]+/m.test(s5Main), `主身 Reply-To 应为 relay:<msgId>：${s5Main.slice(0, 260)}`);
     assert.equal(s5Main.includes('from-role-should-lose'), false, '配置 fromRole 不得覆盖 exec 来源');
     assert.equal(fromSeg.ok, true, JSON.stringify(fromSeg));
     assert.ok(s5Seg.includes('From: QA · DSH 插件组（群分身）'), `群分身来源写错：${s5Seg.slice(0, 160)}`);
-    assert.ok(/^Reply-To: DSH 插件组:QA（回信请用 relay_deliver/m.test(s5Seg), `群分身 Reply-To 写错：${s5Seg.slice(0, 260)}`);
+    assert.ok(/^Reply-To: relay:[0-9a-f]{6,}-[0-9a-z]+/m.test(s5Seg), `群分身 Reply-To 应为 relay:<msgId>：${s5Seg.slice(0, 260)}`);
     const expect = buildRelayToolFile({ target: 'DSH 插件组:QA', subject: 'S5 群分身来源', kind: 'REPORT', body: '@QA 我以群分身身份投', replyTo: 'DSH 插件组:QA' });
     assert.equal(path.basename(fromSeg.delivered), expect.relName, '身份与提示不得进幂等键');
   });
@@ -4861,12 +4862,14 @@ for (const d of [dirA, dirB, dirC, dirD1, dirD2, dirE, ...extraDirs]) {
   const t1 = await s66Handler({ target: '大肥鱼@主身', subject: 'T1 自指同会话', body: '给自己留个便签' }, { agent: { id: s66MainSid } });
   const t1Text = t1.ok ? fs.readFileSync(t1.delivered, 'utf8') : '';
   const t1Lines = t1Text.split('\n');
-  check('T1 A 档同会话：note 逐字、件头第三行 Self-Addressed: same-session、提示段首行、日志 kind=A、不写 rejected', () => {
+  check('T1 A 档同会话：note 逐字、件头第三行 Self-Addressed: same-session、提示段含自指提示且凭据在前、日志 kind=A、不写 rejected', () => {
     assert.equal(t1.ok, true, JSON.stringify(t1));
     assert.equal(t1.note, selfNoteA, `note 不符：${JSON.stringify(t1.note)}`);
     assert.equal(t1Lines[2], 'Self-Addressed: same-session', `件头第三行不符：${JSON.stringify(t1Lines[2])}`);
     const notice = t1Text.slice(t1Text.indexOf('<!-- relay-notice begin -->'));
-    assert.ok(notice.split('\n')[1] === '提示：这条消息是发给你自己的（同一会话）。', `提示段首行不符：${JSON.stringify(notice.slice(0, 120))}`);
+    // 0.6.9：凭据四行在前，0.6.6 自指提示在其后（设计稿 §2.1 样本次序）。
+    assert.ok(/^Relay-Msg-Id: [0-9a-f]{6,}-[0-9a-z]+/.test(notice.split('\n')[1]), `提示段首行应为 Relay-Msg-Id：${JSON.stringify(notice.slice(0, 120))}`);
+    assert.ok(notice.includes('提示：这条消息是发给你自己的（同一会话）。'), `提示段缺自指提示：${JSON.stringify(notice.slice(0, 260))}`);
     assert.ok(s66Log(s66StateDir).includes('WARN self-addressed kind=A from=df11aa22 to=df11aa22'), `日志缺 kind=A：${s66Log(s66StateDir).slice(-400)}`);
     assert.equal(fs.existsSync(path.join(s66StateDir, 'rejected.json')), false, '自指提示不得写 rejected.json');
   });
@@ -4924,6 +4927,331 @@ for (const d of [dirA, dirB, dirC, dirD1, dirD2, dirE, ...extraDirs]) {
     assert.equal(rendered3.includes('发给你自己'), false, `T3 渲染不得带自指文案：${rendered3}`);
     assert.equal(rendered3.split('\n').length, 1, `T3 渲染应只有一行：${JSON.stringify(rendered3)}`);
   });
+}
+
+// ===== 0.6.9 真回程：Relay-Msg-Id ＋ In-Reply-To（判据 ⓪–⑬）=====
+{
+  const r9Root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-069-'));
+  const r9PrevProfile = process.env.DSH_PROFILE_DIR;
+  process.env.DSH_PROFILE_DIR = r9Root;              // relayStateDir() = <root>/dsh-handoff-relay
+  const r9StateDir = path.join(r9Root, 'dsh-handoff-relay');   // = relayStateDir()，DSH_PROFILE_DIR 已指向 r9Root
+  fs.mkdirSync(r9StateDir, { recursive: true });
+  const r9IndexRows = () => readReplyIndex(r9StateDir).rows;
+  const r9Log = () => {
+    try { return fs.readFileSync(path.join(r9StateDir, 'relay.log'), 'utf8'); } catch { return ''; }
+  };
+  const r9Warn = (needle) => r9Log().split(/\r?\n/).filter((l) => l.includes('reply-warn') && l.includes(needle));
+
+  const r9Dfy = 'session-0690aa01-1111-4111-8111-000000000001';   // 大肥鱼 · 主身
+  const r9Qa = 'session-0690bb02-1111-4111-8111-000000000002';    // QA · 主身
+  const r9Seg = 'session-0690cc03-1111-4111-8111-000000000003';   // QA · DSH 插件组（群分身）
+  const r9StatePath = path.join(r9Root, 'state.json');
+  fs.writeFileSync(r9StatePath, JSON.stringify({
+    version: 1,
+    bots: {
+      'bot-dfy': { id: 'bot-dfy', name: '大肥鱼', sessionId: r9Dfy },
+      'bot-qa': { id: 'bot-qa', name: 'QA', sessionId: r9Qa },
+    },
+    rooms: {
+      'room-1': { id: 'room-1', name: 'DSH 插件组', members: ['bot-dfy', 'bot-qa'], sessions: { 'bot-qa': r9Seg } },
+    },
+  }), 'utf8');
+
+  const r9DirP = path.join(r9Root, 'to-parent');    // 父件/回件出口（声明地址 = QA 主身）
+  const r9DirG = path.join(r9Root, 'to-group');     // 群件出口（目录名即 to-group ⇒ 闸生效）
+  fs.mkdirSync(r9DirP, { recursive: true });
+  fs.mkdirSync(r9DirG, { recursive: true });
+
+  const r9Resolve = (addr) => {
+    if (addr === 'QA@主身') return { ok: true, kind: 'main', botId: 'bot-qa', botName: 'QA', id: r9Qa, sessionId: r9Qa, title: 'QA', aliasOfMain: false };
+    if (addr === '大肥鱼@主身') return { ok: true, kind: 'main', botId: 'bot-dfy', botName: '大肥鱼', id: r9Dfy, sessionId: r9Dfy, title: '大肥鱼', aliasOfMain: false };
+    if (addr === 'DSH 插件组:QA') return { ok: true, kind: 'group', botId: 'bot-qa', botName: 'QA', id: r9Seg, sessionId: r9Seg, title: 'QA · DSH 插件组', roomName: 'DSH 插件组', aliasOfMain: false };
+    throw new Error(`unexpected address ${addr}`);
+  };
+  const r9Members = () => ({
+    roomName: 'DSH 插件组', roomId: 'room-1', total: 2,
+    members: [
+      { botName: '大肥鱼', address: 'DSH 插件组:大肥鱼', hasSegment: true },
+      { botName: 'QA', address: 'DSH 插件组:QA', hasSegment: false },
+    ],
+  });
+  const r9Routes = [
+    { dir: r9DirP, targetIdentity: 'QA@主身', targetSessionId: '', targetTitle: '', fromRole: 'r9' },
+    { dir: r9DirG, targetIdentity: 'DSH 插件组:QA', targetSessionId: '', targetTitle: '', fromRole: 'r9' },
+  ];
+  const r9Handler = createRelayToolHandler({
+    routes: r9Routes, stateDir: r9StateDir, inlineMaxChars: 4000,
+    resolveAddress: r9Resolve, statePath: r9StatePath, listMembers: r9Members,
+  });
+
+  // 投递侧：真实 watch 路径（拦下 fs.watch，手动触发事件）
+  const r9BySid = {};
+  const r9Seen = [];
+  const r9Titles = { [r9Dfy]: '大肥鱼', [r9Qa]: 'QA', [r9Seg]: 'QA · DSH 插件组' };
+  const r9Ctx = {
+    agents: {
+      get: (id) => {
+        const title = r9Titles[id];
+        if (!title) return undefined;
+        return {
+          id, title, session: { id },
+          followup: (m) => {
+            const text = String(m.content[0].text);
+            (r9BySid[id] = r9BySid[id] || []).push(text);
+            r9Seen.push({ sid: id, text });
+          },
+        };
+      },
+      roots: () => Object.keys(r9Titles).map((id) => ({ id, title: r9Titles[id] })),
+    },
+    logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    get: () => null,
+  };
+  const r9Box = capturingWatch();
+  const r9Disp = withFs(r9Box.patch, () => apply(r9Ctx, {
+    watches: [
+      { dir: r9DirP, targetSessionId: r9Qa },
+      { dir: r9DirG, targetSessionId: r9Seg },
+    ],
+    stableMs: 60,
+  }));
+  // 落盘件的原件在投递成功后会被移进 delivered/，所以「件内凭据」必须在投递前抓一份缓存。
+  const r9Piece = new Map();
+  const r9Remember = (res) => {
+    const name = path.basename(res.delivered || '');
+    if (!name || r9Piece.has(name)) return;
+    try {
+      const text = fs.readFileSync(res.delivered, 'utf8');
+      r9Piece.set(name, { meta: parseRelayBlockMeta(text), text });
+    } catch { /* 已被移走：留给 r9Meta 的兜底 */ }
+  };
+  const r9Drop = async (res, dir = r9DirP) => {
+    assert.equal(res.ok, true, JSON.stringify(res));
+    r9Remember(res);
+    const cb = dir === r9DirG ? r9Box.cbs[1] : r9Box.cbs[0];
+    cb('change', path.basename(res.delivered));
+    await sleep(140);
+    return res;
+  };
+  const r9New = async (args, execSid) => r9Drop(await r9Handler(args, { agent: { id: execSid } }));
+  const r9CountFor = (sid) => (r9BySid[sid] || []).length;
+  // 凭据从落盘件里读（工具结果面不新增字段：判据要求 tool-deliver/返回文案保持原样）。
+  const r9PieceOf = (res) => {
+    const name = path.basename(res.delivered || '');
+    if (r9Piece.has(name)) return r9Piece.get(name);
+    r9Remember(res);
+    assert.ok(r9Piece.has(name), `找不到已投件：${name}`);
+    return r9Piece.get(name);
+  };
+  const r9Meta = (res) => r9PieceOf(res).meta;
+  const r9Text = (res) => r9PieceOf(res).text;
+
+  // ⓪ 同内容不同目标 ⇒ 两个 msgId；同目标同字节重复 ⇒ deduped、无新台账行、id 不变
+  const p0 = await r9Handler({ target: 'QA@主身', subject: '⓪ 父件', body: '@QA 回我' }, { agent: { id: r9Dfy } });
+  await r9Drop(p0);
+  const m0 = r9Meta(p0);
+  const p0Dup = await r9Handler({ target: 'QA@主身', subject: '⓪ 父件', body: '@QA 回我' }, { agent: { id: r9Dfy } });
+  const p0Other = await r9Handler({ target: 'DSH 插件组:QA', subject: '⓪ 父件', mention: 'QA', body: '@QA 回我' }, { agent: { id: r9Dfy } });
+  const m0Other = r9Meta(p0Other);
+  check('⓪ 同内容不同目标得两个 msgId；同目标同字节第二次 deduped、不新增台账行、id 不变', () => {
+    assert.match(m0.msgId, /^[0-9a-f]{10}-[0-9a-z]+$/, `msgId 形态不符：${m0.msgId}`);
+    assert.equal(p0Dup.deduped, true, '同目标同字节第二次必须 deduped');
+    assert.equal(r9Meta(p0Dup).msgId, m0.msgId, 'dedupe 后不得换 id');
+    assert.notEqual(m0Other.msgId, m0.msgId, '换目标必须换 msgId');
+    const rows = r9IndexRows();
+    assert.equal(rows.filter((r) => r.msgId === m0.msgId).length, 1, '父件只能有一条台账');
+    assert.equal(rows.filter((r) => r.msgId === m0Other.msgId).length, 0, '群件被闸拒，不得入账');
+  });
+
+  // ① 子件 In-Reply-To 命中、件内声明地址与台账身份不同 ⇒ 只认台账改道
+  const c1 = await r9New({ target: 'QA@主身', subject: '① 回父件', body: '@QA 回你了', inReplyTo: m0.msgId }, r9Qa);
+  const m1 = r9Meta(c1);
+  check('① 回程改道：投给台账里的发件会话（不是声明地址），并落 target-override 行', () => {
+    const row = r9IndexRows().find((r) => r.msgId === m1.msgId);
+    assert.ok(row, '子件必须入账');
+    assert.equal(row.depth, 1, `子件 depth 应为 1，实际 ${row.depth}`);
+    assert.equal(row.inReplyTo, m0.msgId, 'inReplyTo 应原样记账');
+    assert.equal(row.from.sessionId, r9Qa, '发件会话记错');
+    assert.equal(row.to.sessionId, r9Dfy, '目标是台账里的发件会话（大肥鱼）');
+    const lines = r9Warn('reason=target-override');
+    assert.ok(lines.some((l) => l.includes(`target=${r9Dfy}`) && l.includes('declared=QA@主身') && l.includes('actual=大肥鱼@主身')),
+      `target-override 行不符：${lines.slice(-3).join(' | ')}`);
+    assert.ok((r9BySid[r9Dfy] || []).some((t) => t.includes('① 回父件')), '子件应投给大肥鱼');
+    assert.equal((r9BySid[r9Qa] || []).some((t) => t.includes('① 回父件')), false, '不得照声明地址投给 QA');
+  });
+
+  // ② 未命中 ⇒ 照地址投 ＋ unknown-in-reply-to
+  const beforeUnknown = r9IndexRows().length;
+  const c2 = await r9New({ target: 'QA@主身', subject: '② 未知回信', body: '@QA 猜的 id', inReplyTo: 'deadbeef' }, r9Qa);
+  check('② In-Reply-To 查不到 ⇒ 照地址投，落 unknown-in-reply-to', () => {
+    assert.equal((r9BySid[r9Qa] || []).some((t) => t.includes('② 未知回信')), true, '应照原通道投给 QA');
+    assert.ok(r9Warn('reason=unknown-in-reply-to in-reply-to=deadbeef').length >= 1, '应落 unknown-in-reply-to');
+    assert.equal(r9IndexRows().length, beforeUnknown + 1, '照投的件仍应入账');
+  });
+
+  // ③ 地址写 B、台账属 A ⇒ 投 A（用短号指代同一条父件）
+  const c3 = await r9New({ target: 'QA@主身', subject: '③ 地址写错', body: '@QA 我写错了地址', inReplyTo: m0.shortId }, r9Qa);
+  const m3 = r9Meta(c3);
+  check('③ 用短号回信同样改道到台账目标；短号与 msgId 字面不同', () => {
+    const row = r9IndexRows().find((r) => r.msgId === m3.msgId);
+    assert.ok(row, '短号回件必须入账');
+    assert.equal(row.to.sessionId, r9Dfy, '短号也必须改道到台账目标');
+    assert.notEqual(m0.shortId, m0.msgId, '短号不得等于 msgId');
+    assert.match(m0.shortId, /^relay-\d{8}-[0-9a-z]+$/, `短号形态不符：${m0.shortId}`);
+  });
+
+  // ④ 三次连回：件内 Relay-Depth 不参与；第三层 why=depth；同 id 再回 why=replied
+  const c4a = await r9New({ target: 'QA@主身', subject: '④ 第一层', body: '@QA 一层', inReplyTo: m0.msgId }, r9Dfy);
+  const m4a = r9Meta(c4a);
+  const c4b = await r9New({ target: 'QA@主身', subject: '④ 第二层', body: '@QA 二层', inReplyTo: m4a.msgId }, r9Qa);
+  const m4b = r9Meta(c4b);
+  const c4c = await r9New({ target: 'QA@主身', subject: '④ 第三层', body: '@QA 三层', inReplyTo: m4b.msgId }, r9Qa);
+  const m4c = r9Meta(c4c);
+  const c4d = await r9New({ target: 'QA@主身', subject: '④ 重复回', body: '@QA 又回一层', inReplyTo: m4a.msgId }, r9Qa);
+  const m4d = r9Meta(c4d);
+  check('④ 防环只认台账：第二层 depth=2（件内 Relay-Depth: 0 无效），第三层落 why=depth，重复回落 why=replied', () => {
+    const row = (id) => r9IndexRows().find((r) => r.msgId === id) || {};
+    assert.equal(row(m4a.msgId).depth, 1);
+    assert.equal(row(m4b.msgId).depth, 2, '第二层 depth 应为 2（不读件内 Relay-Depth）');
+    assert.equal(row(m4c.msgId).depth, 3, '第三层 depth 应为 3');
+    const depthWarn = r9Warn('reason=reply-loop-guard why=depth');
+    assert.ok(depthWarn.length >= 1, `第三层应落 why=depth：${JSON.stringify(r9Warn('reply-warn'))}`);
+    assert.ok(depthWarn.some((l) => l.includes('depth=3') && l.includes(`reply-msg-id=${m4c.msgId}`)), '深度超限那行要点名本次回件');
+    assert.ok(r9Warn(`reason=reply-loop-guard why=replied msgId=${m4a.msgId}`).length >= 1, '重复回应落 why=replied');
+    assert.ok(row(m4d.msgId).msgId === m4d.msgId, '重复回件仍要入账并投递');
+    assert.equal((r9BySid[r9Qa] || []).some((t) => t.includes('④ 第三层')), true, '深度超限仍要投（第二层是 QA 发的，故投回 QA）');
+  });
+
+  // ⑤ 主身件有 Relay-Msg-Id＋Reply-To: relay:<id>；resolveReplyTo 语义不变
+  const p5text = r9Text(p0);
+  check('⑤ 主身件带 relay:<msgId> 凭据；resolveReplyTo() 对主身仍返回空串', () => {
+    assert.ok(p5text.includes(`Relay-Msg-Id: ${m0.msgId}`), `件内缺 Relay-Msg-Id：${p5text.slice(0, 300)}`);
+    assert.ok(p5text.includes(`Reply-To: relay:${m0.msgId}`), `件内缺 Reply-To: relay:<id>：${p5text.slice(0, 300)}`);
+    assert.equal(p5text.includes('Reply-To: QA@主身'), false, '主身件不得再写地址型 Reply-To');
+    assert.equal(resolveReplyTo('大肥鱼@主身'), '', 'resolveReplyTo 对主身仍必须返回空串');
+    assert.equal(resolveReplyTo('DSH 插件组:QA'), 'QA@主身', 'resolveReplyTo 既有语义不变');
+  });
+
+  // ⑥ 外部手写件：无凭据、不入账、不可被回
+  const handName = 'r9-handwritten.md';
+  fs.writeFileSync(path.join(r9DirP, handName), '# 手写件\n\n@QA 这条路没有凭据\n', 'utf8');
+  r9Box.cbs[0]('change', handName);
+  await sleep(160);
+  const beforeHand = r9IndexRows().length;
+  const c6 = await r9New({ target: 'QA@主身', subject: '⑥ 回手写件', body: '@QA 回手工件', inReplyTo: 'ffffffffff-zzzz' }, r9Qa);
+  check('⑥ 手写件不生成凭据、不写台账；回它落 unknown-in-reply-to 并照地址投', () => {
+    assert.equal((r9BySid[r9Qa] || []).some((t) => t.includes('手写件')), true, '手写件应照常投递');
+    assert.equal(r9IndexRows().length, beforeHand + 1, '手写件本身不得入账，只有回件入账');
+    assert.ok(r9Warn('reason=unknown-in-reply-to').some((l) => l.includes('ffffffffff-zzzz')), '应落 unknown-in-reply-to');
+  });
+
+  // ⑦ msgId 尾段与台账 at 可互算
+  check('⑦ 台账 at 与 msgId 尾段可互相核对（t36 一致）', () => {
+    for (const row of r9IndexRows()) {
+      const parsed = parseMsgId(row.msgId);
+      assert.ok(parsed, `台账行 msgId 形态不符：${row.msgId}`);
+      assert.equal(parsed.atMs, Date.parse(row.at), `at/尾段不一致：${row.msgId} / ${row.at}`);
+      assert.equal(row.shortId, shortIdOf(row.msgId), '短号必须由 msgId 派生');
+    }
+  });
+
+  // ⑧ 回滚/旧数据：坏行、缺字段、非 delivered 一律按未命中，不炸
+  const r8Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-069-old-'));
+  fs.mkdirSync(r8Dir, { recursive: true });
+  fs.writeFileSync(path.join(r8Dir, 'reply-index.jsonl'), [
+    '{not json at all',
+    JSON.stringify({ msgId: '', outcome: 'delivered' }),
+    JSON.stringify({ msgId: 'abcdef1234-t0001', outcome: 'rejected', from: { sessionId: 's' } }),
+    JSON.stringify({ msgId: 'abcdef1234-t0002', outcome: 'delivered' }),
+  ].join('\n') + '\n', 'utf8');
+  check('⑧ 旧数据/坏行不炸：readReplyIndex 过滤坏行与非 delivered，缺 from 的行查不到目标', () => {
+    const got = readReplyIndex(r8Dir);
+    assert.equal(got.error, '', `读旧台账不应报错：${got.error}`);
+    assert.equal(got.rows.length, 1, `只应留下 1 条 delivered：${JSON.stringify(got.rows)}`);
+    assert.equal(lookupReply(got.rows, 'abcdef1234-t0001').kind, 'unknown', '被拒件不得被回');
+    assert.equal(lookupReply(got.rows, 'abcdef1234-t0002').kind, 'hit', 'delivered 行应命中');
+    assert.equal(lookupReply(got.rows, 'abcdef1234').kind, 'unknown', '缺尾段不得命中');
+  });
+
+  // ⑨ 群闸拒件：不入账（原件先在 to-parent 正常投递并入账，再把同一份字节拷进 to-group 触发闸）
+  const g9 = await r9New({ target: 'QA@主身', subject: '⑨ 群件样本', body: '@不存在的机器人 你好' }, r9Dfy);
+  const g9Text = r9Text(g9);
+  const beforeReject = r9IndexRows().length;
+  fs.writeFileSync(path.join(r9DirG, 'r9-gate-reject.md'), g9Text, 'utf8');
+  r9Box.cbs[1]('change', 'r9-gate-reject.md');
+  await sleep(160);
+  check('⑨ @ 闸拒掉的件不写台账（回程不是免检通路）', () => {
+    const rejectedFile = path.join(r9StateDir, 'rejected.json');
+    const rejected = fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : '';
+    assert.ok(rejected.includes('r9-gate-reject.md'), `应进 rejected.json：${rejected.slice(-400)}`);
+    assert.equal(r9IndexRows().length, beforeReject, '被拒件不得新增台账行');
+    assert.equal((r9BySid[r9Seg] || []).some((t) => t.includes('⑨ 群件样本')), false, '被拒件不得投递');
+  });
+
+  // ⑩ 老件零变化：无发件元数据时 msgId 为空、文案仍是 0.6.8 原文
+  check('⑩ 拿不到发件会话的件与 0.6.8 等价：不发 msgId、件内无凭据行', () => {
+    const old = buildRelayToolFile({ target: 'QA@主身', subject: '⑩ 老调用', body: '@QA 无来源', kind: 'REPORT', replyTo: 'QA@主身' });
+    assert.equal(old.msgId, '', '无来源不得凭空发 id');
+    assert.equal(old.shortId, '');
+    assert.equal(old.content.includes('Relay-Msg-Id:'), false, '件内不得出现凭据行');
+    assert.ok(old.content.includes('单向投递'), '0.6.8 文案必须保持');
+  });
+
+  // ⑪ 拿被拒件/不存在 id 回信 ⇒ unknown 且照地址投（不静默丢件）
+  const c11 = await r9New({ target: 'QA@主身', subject: '⑪ 回被拒件', body: '@QA 回被拒件', inReplyTo: '0123456789-tzzzz' }, r9Qa);
+  check('⑪ 回一个不存在的 id：落 unknown-in-reply-to 且照地址投，不丢件', () => {
+    assert.equal((r9BySid[r9Qa] || []).some((t) => t.includes('⑪ 回被拒件')), true, '不得丢件');
+    assert.ok(r9Warn('in-reply-to=0123456789-tzzzz').length >= 1, '应落 unknown-in-reply-to');
+    assert.ok(r9IndexRows().some((r) => r.msgId === r9Meta(c11).msgId), '照投件仍应入账');
+  });
+
+  // ⑫ 截半与重启：不写半行、id 不复用
+  check('⑫ 台账超 512 KiB 按行截半（不留半行）；mintMsgId 对已有 id 一律避让', () => {
+    const bigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-069-big-'));
+    const bigFile = path.join(bigDir, 'reply-index.jsonl');
+    const filler = `${JSON.stringify({ at: '2026-11-28T00:00:00.000Z', msgId: 'aaaaaaaaaa-t0000', shortId: 'relay-20261128-t0000', outcome: 'delivered', from: { sessionId: 's' } })}\n`;
+    fs.writeFileSync(bigFile, filler.repeat(Math.ceil((512 * 1024 + 8192) / filler.length)), 'utf8');
+    assert.ok(fs.statSync(bigFile).size > 512 * 1024, '前置：台账应超过 512 KiB');
+    const err = appendReplyIndex(bigDir, { at: '2026-11-28T00:00:01.000Z', msgId: 'bbbbbbbbbb-t0001', shortId: 'relay-20261128-t0001', outcome: 'delivered', from: { sessionId: 's' } });
+    assert.equal(err, '', `追加失败：${err}`);
+    assert.ok(fs.statSync(bigFile).size <= 512 * 1024, '截半后应回到上限以内');
+    const text = fs.readFileSync(bigFile, 'utf8');
+    assert.equal(text.endsWith('\n'), true, '截半必须落在行边界');
+    for (const line of text.split('\n').filter(Boolean)) {
+      try { JSON.parse(line); } catch { assert.fail(`出现半行：${line.slice(0, 60)}`); }
+    }
+    assert.ok(readReplyIndex(bigDir).rows.some((r) => r.msgId === 'bbbbbbbbbb-t0001'), '新行必须可读回');
+    const base = 'eeeeeeeeee';
+    const at = 1764374400000;
+    const first = mintMsgId(base, at, { ids: [], shortIds: [] });
+    const again = mintMsgId(base, at, { ids: [first.msgId], shortIds: [] });
+    assert.notEqual(again.msgId, first.msgId, '已有 id 必须避让（重启后亦然）');
+    assert.equal(again.msgId.startsWith(`${first.msgId}-`), true, `顺延形态不符：${again.msgId}`);
+  });
+
+  // ⑬ 短号四条硬断言
+  check('⑬ 短号：投给该行发件会话、全表互不相同、三向一致、零状态', () => {
+    const rows = r9IndexRows();
+    const shorts = rows.map((r) => r.shortId);
+    assert.equal(new Set(shorts).size, shorts.length, '全表 shortId 必须互不相同');
+    for (const row of rows) {
+      assert.equal(row.shortId, shortIdOf(row.msgId), 'shortId 必须由 msgId 派生');
+      assert.equal(lookupReply(rows, row.shortId).row.msgId, row.msgId, 'shortId→msgId 必须一致');
+    }
+    const rowOfC3 = rows.find((r) => r.msgId === r9Meta(c3).msgId);
+    assert.ok(rowOfC3, '短号回件必须入账');
+    assert.equal(rowOfC3.to.sessionId, m0.fromSession, '短号回信必须投给该行发件会话');
+    // 零状态：同一 base 同一毫秒、空台账 ⇒ 恒得同一个 id（没有隐藏计数器）
+    const a = mintMsgId('cccccccccc', 1764374400000, { ids: [], shortIds: [] });
+    const b = mintMsgId('cccccccccc', 1764374400000, { ids: [], shortIds: [] });
+    assert.equal(a.msgId, b.msgId, '短号生成必须零状态');
+    const later = mintMsgId('cccccccccc', 1764374400001, { ids: [], shortIds: [] });
+    assert.notEqual(later.shortId, a.shortId, '不同时刻的短号必须不同');
+  });
+
+  r9Disp();
+  if (r9PrevProfile === undefined) delete process.env.DSH_PROFILE_DIR;
+  else process.env.DSH_PROFILE_DIR = r9PrevProfile;
 }
 
 console.log('\n===== 自测汇总 =====');

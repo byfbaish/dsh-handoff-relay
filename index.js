@@ -949,21 +949,204 @@ export function resolveSelfAddressedKind(sid, source, resolved) {
   return '';
 }
 
+// ===== 0.6.9 真回程：msgId／短号／台账／In-Reply-To =====
+const REPLY_INDEX_FILENAME = 'reply-index.jsonl';
+const REPLY_INDEX_MAX_BYTES = 512 * 1024;
+const REPLY_DEPTH_MAX = 2;
+const REPLY_BASE_LEN = 10;
+const RELAY_CREDENTIAL_HINT = '本件由 relay 投递。回信请把上面的 Relay-Msg-Id 原样抄进 In-Reply-To，不要改大小写；也可用 Relay-Short-Id 指代。';
+const RELAY_NO_CREDENTIAL_TAIL = '本件未带回程凭据，回信按地址投。';
+const MSG_ID_RE = /^([0-9a-f]{6,})-([0-9a-z]+)(?:-([0-9]{1,3}))?$/;
+const SHORT_ID_RE = /^relay-\d{8}-[0-9a-z]+(?:-[0-9]{1,3})?$/;
+
+export function replyIndexPath(stateDir) {
+  return path.join(String(stateDir || relayStateDir()), REPLY_INDEX_FILENAME);
+}
+
+/**
+ * 读台账：只认 outcome=delivered 且带 msgId 的行；坏行／读不到一律按「未命中」处理（回滚安全）。
+ * @returns {{ rows: Array<object>, error: string }}
+ */
+export function readReplyIndex(stateDir) {
+  const file = replyIndexPath(stateDir);
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { rows: [], error: '' };
+    return { rows: [], error: String((err && err.code) || err) };
+  }
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const s = line.trim();
+    if (s === '') continue;
+    try {
+      const r = JSON.parse(s);
+      if (r && typeof r === 'object' && r.outcome === 'delivered' && typeof r.msgId === 'string' && r.msgId !== '') rows.push(r);
+    } catch { /* 坏行按未命中 */ }
+  }
+  return { rows, error: '' };
+}
+
+/** 追加一行；超过 512 KiB 时按行边界截半（对齐 appendSourceWarn 的写法）。返回错误码串，空串＝成功。 */
+export function appendReplyIndex(stateDir, row) {
+  const file = replyIndexPath(stateDir);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch { size = 0; }
+    if (size >= REPLY_INDEX_MAX_BYTES) {
+      const text = fs.readFileSync(file, 'utf8');
+      const half = Math.floor(text.length / 2);
+      const cut = text.indexOf('\n', half);
+      fs.writeFileSync(file, cut === -1 ? '' : text.slice(cut + 1), 'utf8');
+    }
+    fs.appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
+    return '';
+  } catch (err) {
+    return String((err && err.code) || err);
+  }
+}
+
+export function t36Of(ms) {
+  return Math.max(0, Math.floor(Number(ms) || 0)).toString(36);
+}
+
+/** 拆 msgId：`<base>-<t36>` 或顺延形态 `<base>-<t36>-<n>`；不合形态返回 null。 */
+export function parseMsgId(msgId) {
+  const m = MSG_ID_RE.exec(String(msgId == null ? '' : msgId).trim());
+  if (!m) return null;
+  return { base: m[1], tail: m[2], suffix: m[3] ? Number(m[3]) : 0, atMs: parseInt(m[2], 36) };
+}
+
+/** 短号 = relay-<YYYYMMDD(UTC)>-<msgId 尾段>；顺延时尾段连后缀一起带上，保证全表互不相同。 */
+export function shortIdOf(msgId) {
+  const p = parseMsgId(msgId);
+  if (!p) return '';
+  const d = new Date(p.atMs);
+  const ymd = Number.isNaN(d.getTime())
+    ? '19700101'
+    : `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
+  return `relay-${ymd}-${p.tail}${p.suffix ? `-${p.suffix}` : ''}`;
+}
+
+/**
+ * 生成 msgId／短号：同 base 同毫秒顺延 `-2/-3`，写入前避让台账既有 id 与既有短号。
+ * 时钟回拨撞上历史短号时同时顺延并标 shortCollision（调用方记 short-id-collision）。
+ * @param {{ids?: string[], shortIds?: string[]}} taken
+ */
+export function mintMsgId(base, atMs, taken) {
+  const b = String(base || '').slice(0, REPLY_BASE_LEN) || '0000000000';
+  const t = t36Of(atMs);
+  const ids = new Set(Array.isArray(taken && taken.ids) ? taken.ids : []);
+  const shorts = new Set(Array.isArray(taken && taken.shortIds) ? taken.shortIds : []);
+  let shortCollision = false;
+  for (let n = 1; n <= 999; n += 1) {
+    const msgId = n === 1 ? `${b}-${t}` : `${b}-${t}-${n}`;
+    const shortId = shortIdOf(msgId);
+    if (ids.has(msgId)) continue;
+    if (shorts.has(shortId)) { shortCollision = true; continue; }
+    return { msgId, shortId, bumped: n > 1, shortCollision };
+  }
+  const msgId = `${b}-${t}-999`;
+  return { msgId, shortId: shortIdOf(msgId), bumped: true, shortCollision };
+}
+
+/** 件内凭据块的机器行（只读用，注入前整块由 relay 重建成干净版本）。 */
+export function parseRelayBlockMeta(text) {
+  const lines = String(text == null ? '' : text).split(/\r?\n/);
+  const grab = (re) => {
+    for (const line of lines) {
+      const m = re.exec(line);
+      if (m) return m[1];
+    }
+    return '';
+  };
+  return {
+    msgId: grab(/^\s*Relay-Msg-Id\s*[:：]\s*(\S+)\s*$/i),
+    shortId: grab(/^\s*Relay-Short-Id\s*[:：]\s*(\S+)\s*$/i),
+    depth: Number(grab(/^\s*Relay-Depth\s*[:：]\s*(\d+)\s*$/i) || ''),
+    fromSession: grab(/^\s*Relay-From-Session\s*[:：]\s*(\S*)\s*$/i),
+    fromAddress: grab(/^\s*Relay-From-Address\s*[:：]\s*(\S*)\s*$/i),
+    // 件里声明的收件地址（工具通道写进来的 args.target）：只供 target-override 行与台账 to.address 使用，
+    // 注入前整块重建成干净版本，故不进模型消息。
+    declaredAddress: grab(/^\s*Relay-Declared-Address\s*[:：]\s*(\S*)\s*$/i),
+  };
+}
+
+/**
+ * 宽松解析 In-Reply-To（设计稿 §2.4 第 2 步）：大小写不敏感、全角冒号、取首个 token、
+ * 多行取首行；`relay:` 前缀只剥一次。解析不到返回空串。
+ */
+export function parseInReplyTo(text) {
+  const lines = String(text == null ? '' : text).split(/\r?\n/);
+  for (const line of lines) {
+    const m = /^\s*(?:[>*_-]{1,3}\s*)?In-Reply-To\s*[:：]\s*(\S+)/i.exec(line);
+    if (!m) continue;
+    let token = m[1].replace(/^[<'"`]+/, '').replace(/[>'"`,;]+$/, '').trim();
+    if (token.toLowerCase().startsWith('relay:')) token = token.slice('relay:'.length).trim();
+    if (token !== '') return token;
+  }
+  return '';
+}
+
+/**
+ * 查台账（设计稿 §2.4 第 3 步）：msgId 全等优先；否则按短号查，唯一一条才算命中。
+ * @returns {{kind:'hit'|'unknown'|'ambiguous', row?: object, hits?: number}}
+ */
+export function lookupReply(rows, token) {
+  const list = Array.isArray(rows) ? rows : [];
+  const t = String(token == null ? '' : token).trim();
+  if (MSG_ID_RE.test(t)) {
+    const row = list.find((r) => r && r.msgId === t);
+    return row ? { kind: 'hit', row } : { kind: 'unknown' };
+  }
+  // 既不是 msgId 也不是短号形态 ⇒ 未命中（不是「短号多条」）；短号形态才谈唯一性问题。
+  if (!SHORT_ID_RE.test(t)) return { kind: 'unknown' };
+  const hits = list.filter((r) => r && typeof r.shortId === 'string' && r.shortId === t);
+  if (hits.length === 1) return { kind: 'hit', row: hits[0] };
+  return { kind: 'ambiguous', hits: hits.length };
+}
+
 /**
  * 提示段（<200 字），带前导换行，供直接拼在正文末尾。
  * `Reply-To:` 放在标记块内部第一行：它和提醒文本必须同生同灭，否则「关掉提示」时头里会残留一行。
  * 0.6.6：自指提示（A/B）插在 begin 标记之后、Reply-To 之前；仍在同一标记块内，stripRelayNotice 可整段剥离。
  */
-function buildRelayNotice(replyTo, selfKindParam) {
-  // 0.6.5：relay 是单向投递（宿主 send/followup/steer/inject 都不带返回地址），
-  // 所以这里给的是「动作」而不只是地址；解析不出地址时整行不写——写「未知」会被读成「有回程、地址待补」。
-  const where = String(replyTo || '');
-  const replyLine = where
-    ? `Reply-To: ${where}（回信请用 relay_deliver 投该地址；本轮结尾文本不会回到发件人）\n`
-    : '';
-  const selfKind = selfAddressedKindOf(selfKindParam);
+function buildRelayNotice(options) {
+  const o = options && typeof options === 'object' ? options : {};
+  // 兼容旧调用形态：buildRelayNotice(replyTo) 等价于 { replyTo }。
+  const replyTo = typeof options === 'string' ? options : o.replyTo;
+  const selfKind = selfAddressedKindOf(typeof options === 'string' ? '' : o.selfAddressed);
   const selfLine = selfKind ? `${SELF_ADDRESSED_NOTICE[selfKind]}\n` : '';
-  return `\n${RELAY_NOTICE_BEGIN}\n${selfLine}${replyLine}本件由 relay 投递。本件是单向投递，没有回程；回信必须另投一次。\n${RELAY_NOTICE_END}\n`;
+  const msgId = typeof o.msgId === 'string' ? o.msgId : '';
+  const where = String(replyTo || '');
+  if (msgId === '') {
+    // 无凭据件（0.6.8 及以前的老件、A 类外部目录手写件）：提示段与 0.6.8 逐字相同，保证「老件零变化」。
+    const replyLine = where
+      ? `Reply-To: ${where}（回信请用 relay_deliver 投该地址；本轮结尾文本不会回到发件人）\n`
+      : '';
+    return `\n${RELAY_NOTICE_BEGIN}\n${selfLine}${replyLine}本件由 relay 投递。本件是单向投递，没有回程；回信必须另投一次。\n${RELAY_NOTICE_END}\n`;
+  }
+  const shortId = typeof o.shortId === 'string' && o.shortId !== '' ? o.shortId : shortIdOf(msgId);
+  const depth = Number.isFinite(o.depth) && o.depth >= 0 ? Math.floor(o.depth) : 0;
+  // 机器专用行（Relay-From-Session／Relay-From-Address／In-Reply-To）：随块落盘、注入前整块重建成干净版本，
+  // 因此永远不会出现在模型看到的消息里；旧版回滚时随整块剥掉（设计稿 §2.1 回滚安全）。
+  const hidden = Array.isArray(o.hiddenLines)
+    ? o.hiddenLines.filter((line) => typeof line === 'string' && line.trim() !== '')
+    : [];
+  const lines = [
+    '',
+    RELAY_NOTICE_BEGIN,
+    `Relay-Msg-Id: ${msgId}`,
+    `Relay-Short-Id: ${shortId}`,
+    `Reply-To: relay:${msgId}（回信请带 In-Reply-To 用 relay_deliver 投该地址）`,
+    `Relay-Depth: ${depth}`,
+    ...hidden,
+  ];
+  if (selfKind) lines.push(SELF_ADDRESSED_NOTICE[selfKind]);
+  lines.push(RELAY_CREDENTIAL_HINT, RELAY_NOTICE_END, '');
+  return lines.join('\n');
 }
 const IDENTITY_FALLBACK_TITLE = '(无标题)';
 const IDENTITY_LINE_RE = /^(?:From|To)\s*[:：]\s*\S.*$/;
@@ -1071,7 +1254,7 @@ function inlineBodyOf(fullPath, state, cap) {
   return body;
 }
 
-function buildMessage(relName, fullPath, state, reason, template, identity, inlineMaxChars, replyNotice) {
+function buildMessage(relName, fullPath, state, reason, template, identity, inlineMaxChars, replyNotice, replyInfo) {
   const cap = Number.isFinite(inlineMaxChars) && inlineMaxChars > 0 ? inlineMaxChars : DEFAULT_INLINE_MAX_CHARS;
   const withBody = String(template).includes('{body}');
   let rendered = template.replaceAll('{file}', relName).replaceAll('{path}', fullPath)
@@ -1081,8 +1264,19 @@ function buildMessage(relName, fullPath, state, reason, template, identity, inli
   const text = rendered;
   const head = buildIdentityHead(identity);
   // 0.6.3：模板与正文自带的提示段先剥掉，再按开关决定是否由 relay 追加唯一一段。
+  // 0.6.9：关掉提示段的件尾改为「本件未带回程凭据，回信按地址投。」（设计稿 §2.1／§11 第 2 条）；
+  // 开着的件按凭据有无走新块（有 msgId）或 0.6.8 原块（无凭据＝老件零变化）。
   const withNotice = replyNotice === undefined ? DEFAULT_REPLY_NOTICE : replyNotice !== false;
-  const noticeTail = withNotice ? buildRelayNotice(identity && identity.replyTo) : '';
+  const info = replyInfo && typeof replyInfo === 'object' ? replyInfo : {};
+  const noticeTail = withNotice
+    ? buildRelayNotice({
+      replyTo: identity && identity.replyTo,
+      selfAddressed: identity && identity.selfAddressed,
+      msgId: typeof info.msgId === 'string' ? info.msgId : '',
+      shortId: typeof info.shortId === 'string' ? info.shortId : '',
+      depth: Number.isFinite(info.depth) ? info.depth : 0,
+    })
+    : `\n${RELAY_NO_CREDENTIAL_TAIL}\n`;
   return Object.freeze({
     id: randomUUID(),
     role: 'user',
@@ -1582,6 +1776,11 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
     clearTimeout(state.timer);
     pending.delete(relName);
     const full = path.join(watchDir, relName);
+    // 0.6.9：凭据只存在于提示段块内，故必须在剥块之前读原文；读不到按无凭据处理（与 0.6.8 一致）。
+    let rawText = '';
+    try { rawText = fs.readFileSync(full, 'utf8'); } catch { rawText = ''; }
+    const meta = parseRelayBlockMeta(rawText);
+    const inReplyTo = parseInReplyTo(rawText);
     // 先解析、后标记：解析不到就不进 delivered，文件保持「未投递」，下次事件/重载再试。
     const resolved = resolveNow(relName);
     if (!resolved.ok) {
@@ -1595,67 +1794,205 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
       log(ctx, 'warn', `[${PLUGIN_NAME}] ${label} 会话 ${resolved.id} 投递时已不可用；文件 ${full} 未投递`);
       return;
     }
+    // 0.6.9 回程判定（设计稿 §2.4）：去重与目标解析之后、@ 闸之前定「最终目标」。
+    // 失败安全一律「照原通道投」，只有台账命中且能解析出会话才改道。
+    const index = readReplyIndex(stateDir);
+    const replyWarn = (text) => relayLog(ctx, stateDir, 'warn', `reply-warn ${text}`);
+    let finalResolved = resolved;
+    let finalAgent = agent;
+    let overridden = false;
+    let replyDepth = 0;
+    let replyHit = null;
+    if (inReplyTo !== '') {
+      const found = lookupReply(index.rows, inReplyTo);
+      if (found.kind === 'unknown') {
+        replyWarn(`reason=unknown-in-reply-to in-reply-to=${inReplyTo}`);
+      } else if (found.kind === 'ambiguous') {
+        replyWarn(`reason=ambiguous-short-id short-id=${inReplyTo} hits=${found.hits}`);
+      } else {
+        replyHit = found.row;
+        const rowFrom = found.row && found.row.from && typeof found.row.from === 'object' ? found.row.from : {};
+        const fromSid = typeof rowFrom.sessionId === 'string' ? rowFrom.sessionId : '';
+        const fromAddr = typeof rowFrom.address === 'string' ? rowFrom.address : '';
+        const hitId = String(found.row.msgId || '');
+        let picked = null;
+        if (fromSid !== '') picked = resolveForReplyById(fromSid);
+        if (!picked && fromAddr !== '') picked = resolveForReplyByAddress(fromAddr);
+        if (!picked) {
+          replyWarn(`reason=reply-target-unresolved msgId=${hitId}`);
+        } else if (channelRequiresMention() && roomNameOfResolved(picked) === '') {
+          // 原通道需要 @、但最终目标解析不出房间 ⇒ 失败安全：不改道、照原通道投（设计稿 §2.4 第 5 步末条）。
+          replyWarn(`reason=reply-target-unresolved msgId=${hitId} room=unresolved`);
+        } else {
+          finalResolved = picked;
+          finalAgent = picked.agent;
+          overridden = true;
+          replyDepth = (Number(found.row.depth) || 0) + 1;
+          // 防环守卫只认台账：件内 Relay-Depth 不参与任何判定（设计稿 §2.5）。
+          const replied = index.rows.some((row) => row && row.inReplyTo === hitId);
+          if (replyDepth > REPLY_DEPTH_MAX) {
+            const ownId = meta.msgId !== '' ? ` reply-msg-id=${meta.msgId}` : '';
+            replyWarn(`reason=reply-loop-guard why=depth msgId=${hitId} depth=${replyDepth}${ownId}`);
+          }
+          if (replied) replyWarn(`reason=reply-loop-guard why=replied msgId=${hitId}`);
+        }
+      }
+    }
     // 0.6.2 文件通道闸：目标是群（或目录就叫 to-group）而正文没有可用的半角 @ ⇒ 不投递、原文留原地。
     // 0.6.3：判据与工具路径同源（checkMentionForRoom）——@所有人 或 @<本房间成员> 才算有 @。
     // 闸位置不变：所有投递入口（DONE/stable/重扫）都汇流到 deliver()，故 stableMs 分支同样被闸住。
+    // 0.6.9：回程不是免检通路——原通道这一道闸先行，改道后再按最终目标重过一遍（设计稿 §2.4 第 5 步）。
+    const textForMention = stripIdentityLines(rawText);
     if (channelRequiresMention()) {
-      let rawText = '';
-      try { rawText = stripIdentityLines(fs.readFileSync(full, 'utf8')); } catch { rawText = ''; }
       const room = channelRoomName();
       if (!room) { rejectNoMention(relName, state, 'ROOM_UNRESOLVED'); return; }
       let members = [];
       try { members = listRoomMembers(readStateFile(defaultStatePath()), room).members; }
       catch { rejectNoMention(relName, state, 'ROOM_UNRESOLVED', room); return; }
-      const mentionVerdict = checkMentionForRoom(rawText, room, members);
+      const mentionVerdict = checkMentionForRoom(textForMention, room, members);
       if (!mentionVerdict.ok) {
         // 两种拒绝都给（文件通道一律不投），但文案分开：没写 @ vs @ 了不在本群的人。
         rejectNoMention(relName, state, mentionVerdict.code, room, mentionVerdict.names || []);
         return;
       }
     }
-    // P54：To 由 relay 生成——标题优先取 resolved.title（resolveNow 已带回），
-    // 缺失再 sessionTitleOf(ctx, agent)，都取不到写 (无标题)；id8 取 resolved.id 前 8 位；
+    if (overridden) {
+      // 最终目标解析到房间（群）⇒ 用同一个闸重判；目标是主身/私聊 ⇒ 该通道本就无闸，不适用。
+      const finalRoom = roomNameOfResolved(finalResolved);
+      if (finalRoom !== '') {
+        let finalMembers = [];
+        try { finalMembers = listRoomMembers(readStateFile(defaultStatePath()), finalRoom).members; }
+        catch { rejectNoMention(relName, state, 'ROOM_UNRESOLVED', finalRoom); return; }
+        const finalVerdict = checkMentionForRoom(textForMention, finalRoom, finalMembers);
+        if (!finalVerdict.ok) {
+          rejectNoMention(relName, state, finalVerdict.code, finalRoom, finalVerdict.names || []);
+          return;
+        }
+      }
+    }
+    // 每次改道都落一行（不只冲突时）：回答「这条为什么没投给该 watch 原定目标」（设计稿 §2.4 第 6 步）。
+    if (overridden) {
+      const declared = meta.declaredAddress !== ''
+        ? meta.declaredAddress
+        : (target && typeof target.value === 'string' ? target.value : '');
+      const rowFrom = replyHit && replyHit.from && typeof replyHit.from === 'object' ? replyHit.from : {};
+      const actual = String(rowFrom.address || rowFrom.sessionId || '');
+      replyWarn(`reason=target-override in-reply-to=${inReplyTo} declared=${declared} actual=${actual} target=${finalResolved.id}`);
+    }
+    // P54：To 由 relay 生成——标题优先取解析结果（resolveNow 已带回），
+    // 缺失再 sessionTitleOf(ctx, agent)，都取不到写 (无标题)；id8 取会话 id 前 8 位；
     // 标题含 ` · ` 判群分身，否则主身。
     // P54-fix2：From 优先级 = 桩件正文首条 `From:` ＞ 该 watch 的 fromRole ＞ UNKNOWN；
     // 两者并存且不等 ⇒ 仍注入正文值，另写一行 `身份冲突` 并在条目里标 fromConflict。
     // P54-fix3：id8 改为「剥 session- 前缀后取 8 位」（D-TO8）；标题段经 headerTitleOf 保证不留空段。
-    const title = headerTitleOf(resolved.title, sessionTitleOf(ctx, agent));
-    const id8 = id8Of(resolved.id);
+    const title = headerTitleOf(finalResolved.title, sessionTitleOf(ctx, finalAgent));
+    const id8 = id8Of(finalResolved.id);
     const kind = title.includes(' · ') ? '群分身' : '主身';
     const fromLine = readStubFromLine(full);
     const stubFrom = fromLine ? fromLine.replace(/^From\s*[:：]\s*/, '') : '';
     const from = resolveFromText(stubFrom, fromRole);
-    // 0.6.3：Reply-To 只从 targetIdentity 派生（群地址 → 该 Bot 的 @主身）；其它绑定方式解析不出就省略。
+    // 0.6.3：地址型 Reply-To 只从 targetIdentity 派生（群地址 → 该 Bot 的 @主身）；其它绑定方式解析不出就省略。
     const identity = {
       title, id8, kind, fromText: from.fromText,
       replyTo: resolveReplyTo(target && target.kind === 'identity' ? target.value : ''),
     };
-    const message = buildMessage(relName, full, state, reason, cfg.message, identity, cfg.inlineMaxChars, cfg.replyNotice);
-    // 审计字段 injectedHeader 与注入同源：两行头文本（不带尾换行）。
-    const injectedHeader = buildIdentityHead(identity).replace(/\n$/, '');
     const fileDigest = typeof state.contentHash === 'string' && state.contentHash
       ? state.contentHash
       : contentHashOfFile(full);
+    // 0.6.9 凭据：件内已有 msgId 就沿用（同件重投 id 不变）；否则只有「发件会话或发件地址可解析」时才发新 id。
+    // 两者都没有的件（A 类外部目录手写件）与 0.6.8 等价：不补写、不反推、不可被回（设计稿 §3、§2.6）。
+    let replyInfo = { msgId: '', shortId: '', depth: 0 };
+    if (meta.msgId !== '' && MSG_ID_RE.test(meta.msgId)) {
+      replyInfo = { msgId: meta.msgId, shortId: meta.shortId || shortIdOf(meta.msgId), depth: overridden ? replyDepth : 0 };
+    } else if (meta.fromSession !== '' || meta.fromAddress !== '') {
+      const minted = mintMsgId(replyBaseOf(relName, fileDigest), Date.now(), {
+        ids: index.rows.map((row) => row.msgId),
+        shortIds: index.rows.map((row) => row.shortId),
+      });
+      if (minted.shortCollision) replyWarn(`reason=short-id-collision short-id=${minted.shortId} bumped=${minted.msgId}`);
+      replyInfo = { msgId: minted.msgId, shortId: minted.shortId, depth: overridden ? replyDepth : 0 };
+    }
+    const message = buildMessage(relName, full, state, reason, cfg.message, identity, cfg.inlineMaxChars, cfg.replyNotice, replyInfo);
+    // 审计字段 injectedHeader 与注入同源：两行头文本（不带尾换行）。
+    const injectedHeader = buildIdentityHead(identity).replace(/\n$/, '');
     try {
-      agent.followup(message);
+      finalAgent.followup(message);
       rememberDeliveredSnapshot(ctx, stateDir, watchDir, relName, {
         size: state.size,
         mtimeMs: state.mtimeMs,
         contentHash: fileDigest,
       }, {
-        targetSessionId: resolved.id,
+        targetSessionId: finalResolved.id,
         fileHash: fileDigest.slice(0, 12),
         injectedHeader,
         fromConflict: from.conflict,
       });
-      log(ctx, 'info', `[${PLUGIN_NAME}] 已投递 → ${resolved.id}（${label}，文件=${full}，触发=${reason}）`);
+      log(ctx, 'info', `[${PLUGIN_NAME}] 已投递 → ${finalResolved.id}（${label}，文件=${full}，触发=${reason}）`);
       relayLog(ctx, stateDir, 'info', `注入身份 from=${from.fromText} to=${id8}|${title}|${kind}`);
       if (from.conflict) {
         relayLog(ctx, stateDir, 'warn', `身份冲突 relName=${path.basename(relName)} stub=${from.stubFrom} watch=${from.watchFrom}`);
       }
+      // 0.6.9：注入成功后写台账（被任何闸拒掉的件不写，设计稿 §2.3）。
+      if (replyInfo.msgId !== '') {
+        const parsed = parseMsgId(replyInfo.msgId);
+        const atMs = parsed ? parsed.atMs : Date.now();
+        const declared = meta.declaredAddress !== ''
+          ? meta.declaredAddress
+          : (target && typeof target.value === 'string' ? target.value : '');
+        const writeErr = appendReplyIndex(stateDir, {
+          at: new Date(atMs).toISOString(),
+          msgId: replyInfo.msgId,
+          shortId: replyInfo.shortId,
+          base: parsed ? parsed.base : '',
+          dirKey: dirKeyOf(watchDir),
+          relName: path.basename(relName),
+          channel: 'file',
+          depth: replyInfo.depth,
+          from: {
+            sessionId: meta.fromSession || '',
+            address: meta.fromAddress || '',
+            botName: from.fromText,
+          },
+          to: { sessionId: finalResolved.id, address: declared },
+          inReplyTo: inReplyTo === '' ? null : inReplyTo,
+          outcome: 'delivered',
+        });
+        if (writeErr !== '') replyWarn(`reason=reply-index-write-failed err=${writeErr}`);
+      }
       // 移动放在微任务里：同步投递路径（含测试里的 stat 断言）不感知文件尚未移走。
       queueMicrotask(() => takeDelivered(ctx, label, deliveredRoot, watchDir, relName, full, state, stateDir));
     } catch (err) { log(ctx, 'warn', `[${PLUGIN_NAME}] followup 抛错：${String(err)}`); }
+  }
+
+  /** 回程命中后的目标解析：先会话 id，再地址；解不到返回 null（失败安全，不改道）。 */
+  function resolveForReplyById(sid) {
+    const found = findAgentById(ctx, sid, warnErr);
+    if (!found) return null;
+    return { id: sid, title: sessionTitleOf(ctx, found) || IDENTITY_FALLBACK_TITLE, agent: found };
+  }
+
+  function resolveForReplyByAddress(address) {
+    let r;
+    try { r = resolveAddressNow(address); } catch { return null; }
+    if (!r || typeof r.sessionId !== 'string' || r.sessionId === '') return null;
+    const found = findAgentById(ctx, r.sessionId, warnErr);
+    if (!found) return null;
+    return { id: r.sessionId, title: sessionTitleOf(ctx, found) || r.title || IDENTITY_FALLBACK_TITLE, agent: found };
+  }
+
+  /** 群分身的标题形如「<Bot> · <群名>」；非群目标返回空串（闸不适用）。 */
+  function roomNameOfResolved(r) {
+    const t = String((r && r.title) || '');
+    const cut = t.indexOf(' · ');
+    return cut > 0 ? t.slice(cut + 3).trim() : '';
+  }
+
+  /** 文件通道基串：dirKey ＋ 文件名 ＋ 内容摘要（设计稿 §2.2 第二支）。 */
+  function replyBaseOf(rel, digest) {
+    return createHash('sha256')
+      .update(`${dirKeyOf(watchDir)}\n${rel}\n${digest}`)
+      .digest('hex')
+      .slice(0, REPLY_BASE_LEN);
   }
 
   /** timer 到期：再读一次 stat；没变 ⇒ 投递，变了 ⇒ 重新计时且「不投递、不排队」。 */
@@ -1901,6 +2238,10 @@ const TOOL_PARAMETERS = Object.freeze({
       enum: Array.from(TOOL_KINDS),
       description: '消息性质，缺省 REPORT。',
     },
+    inReplyTo: {
+      type: 'string',
+      description: '可选。回信时把原件的 Relay-Msg-Id（或 Relay-Short-Id）原样抄进来：relay 查台账把目标强制改回原发件会话，忽略 target 里的地址。抄错即按地址投并记 unknown-in-reply-to。',
+    },
   },
 });
 
@@ -1960,7 +2301,17 @@ export function validateRelayToolArgs(args) {
   if (bodyBytes > TOOL_BODY_MAX_BYTES) {
     return { error: toolFail('E_BODY_TOO_LARGE', '', 'body', `body 共 ${bodyBytes} 字节，超过 1 MiB 上限：把正文落到文件，body 只写一段短摘要＋路径`) };
   }
-  return { value: { target, subject, kind, body, mention } };
+  if (a.inReplyTo !== undefined && a.inReplyTo !== null && typeof a.inReplyTo !== 'string') {
+    return { error: toolFail('E_ARGS_INVALID', '', 'inReplyTo', 'inReplyTo 只能是字符串：填原件的 Relay-Msg-Id（或 Relay-Short-Id），不填则不回程') };
+  }
+  let inReplyTo = '';
+  if (typeof a.inReplyTo === 'string' && a.inReplyTo.trim() !== '') {
+    inReplyTo = parseInReplyTo(`In-Reply-To: ${a.inReplyTo}`);
+    if (inReplyTo === '' || /[\s]/.test(inReplyTo)) {
+      return { error: toolFail('E_ARGS_INVALID', '', 'inReplyTo', 'inReplyTo 里取不到单个 token：原样抄原件的 Relay-Msg-Id（形如 9f2c1a3b40-m1x2y3z），不要加空格或换行') };
+    }
+  }
+  return { value: { target, subject, kind, body, mention, inReplyTo } };
 }
 
 /** 路由：先按 targetIdentity 现解析到的 session 相等，再按 targetSessionId 相等；多命中取靠前，全不中 null。 */
@@ -2001,11 +2352,20 @@ export function buildRelayToolFile(input) {
   const subject = String(it.subject || '');
   const kind = String(it.kind || TOOL_DEFAULT_KIND);
   const cleanBody = stripIdentityLines(String(it.body || '')).trim();
-  const hash8 = createHash('sha256')
-    .update(`${target}\n${subject}\n${cleanBody}\n${kind}`)
-    .digest('hex')
-    .slice(0, 8);
+  const digest = createHash('sha256').update(`${target}\n${subject}\n${cleanBody}\n${kind}`).digest('hex');
+  const hash8 = digest.slice(0, 8);
+  const base = digest.slice(0, REPLY_BASE_LEN);
   const relName = `relay-${hash8}.md`;
+  // 凭据由调用方先算好（同参重投要复用旧 id，否则去重失效）；这里只接受显式 msgId。
+  const msgId = typeof it.msgId === 'string' ? it.msgId : '';
+  const shortId = msgId === '' ? '' : (typeof it.shortId === 'string' && it.shortId !== '' ? it.shortId : shortIdOf(msgId));
+  const depth = Number.isFinite(it.depth) && it.depth >= 0 ? Math.floor(it.depth) : 0;
+  const inReplyTo = typeof it.inReplyTo === 'string' ? it.inReplyTo.trim() : '';
+  const hiddenLines = [];
+  if (typeof it.fromSessionId === 'string' && it.fromSessionId !== '') hiddenLines.push(`Relay-From-Session: ${it.fromSessionId}`);
+  if (typeof it.fromAddress === 'string' && it.fromAddress !== '') hiddenLines.push(`Relay-From-Address: ${it.fromAddress}`);
+  if (inReplyTo !== '') hiddenLines.push(`In-Reply-To: ${inReplyTo}`);
+  if (typeof it.declaredAddress === 'string' && it.declaredAddress !== '') hiddenLines.push(`Relay-Declared-Address: ${it.declaredAddress}`);
   const identity = {
     replyTo: String(it.replyTo || ''),
     fromText: it.fromText || IDENTITY_UNKNOWN,
@@ -2016,9 +2376,20 @@ export function buildRelayToolFile(input) {
   };
   // 0.6.3：提示段拼在正文末尾；hash8 只用 cleanBody，提示与 Reply-To 都不进幂等键。
   // 0.6.6：自指提示 A/B 同样只落在头与提示段，不进 hash8。
+  // 0.6.9：凭据（Relay-Msg-Id 等）同样只在块内，块被 stripRelayNotice 整块剥掉，hash8 不受影响。
   const noticeOn = it.replyNotice === false ? false : DEFAULT_REPLY_NOTICE;
-  const content = `${buildIdentityHead(identity)}# ${subject}\n\n${cleanBody}\n${noticeOn ? buildRelayNotice(it.replyTo, identity.selfAddressed) : ''}`;
-  return { relName, content, cleanBody, hash8 };
+  const notice = noticeOn
+    ? buildRelayNotice({
+      replyTo: identity.replyTo,
+      selfAddressed: identity.selfAddressed,
+      msgId,
+      shortId,
+      depth,
+      hiddenLines,
+    })
+    : '';
+  const content = `${buildIdentityHead(identity)}# ${subject}\n\n${cleanBody}\n${notice}`;
+  return { relName, content, cleanBody, hash8, base, msgId, shortId, inReplyTo };
 }
 
 function identityToolMessage(code, reason) {
@@ -2166,7 +2537,21 @@ export function createRelayToolHandler(options) {
     // 0.6.6：自指判定在 source 之后——A 同会话、B 同 botId 另一会话、其余不提示。
     const execSid = sessionIdOfExec(exec);
     const selfKind = resolveSelfAddressedKind(execSid, source, resolved);
-    const built = buildRelayToolFile({
+    // 0.6.9：凭据只在「发件会话或发件地址可解析」时发；两者都没有的件与 0.6.8 等价（不可被回）。
+    const fromAddress = source ? String(source.replyTo || '') : '';
+    const hasSender = execSid !== '' || fromAddress !== '';
+    const base = createHash('sha256')
+      .update(`${target}\n${subject}\n${stripIdentityLines(body).trim()}\n${kind}`)
+      .digest('hex')
+      .slice(0, REPLY_BASE_LEN);
+    const index = readReplyIndex(stateDir);
+    const minted = hasSender
+      ? mintMsgId(base, Date.now(), { ids: index.rows.map((r) => r.msgId), shortIds: index.rows.map((r) => r.shortId) })
+      : { msgId: '', shortId: '', bumped: false, shortCollision: false };
+    if (minted.shortCollision) {
+      relayLog(opt.ctx || null, stateDir, 'warn', `reply-warn reason=short-id-collision short-id=${minted.shortId} bumped=${minted.msgId}`);
+    }
+    const buildOnce = (msgId, shortId) => buildRelayToolFile({
       target,
       subject,
       kind,
@@ -2178,13 +2563,43 @@ export function createRelayToolHandler(options) {
       replyTo: source ? source.replyTo : resolveReplyTo(target),
       replyNotice: opt.replyNotice,
       selfAddressed: selfKind,
+      msgId,
+      shortId,
+      depth: 0,
+      inReplyTo: checked.value.inReplyTo,
+      fromSessionId: execSid,
+      fromAddress,
+      declaredAddress: target,
     });
+    let built = buildOnce(minted.msgId, minted.shortId);
     const full = path.join(route.dir, built.relName);
 
+    // 同参重投：复用同名件里的旧 id，保证内容逐字节一致（否则时间戳会让去重永远不命中）。
     let deduped = false;
-    try {
-      deduped = io.readFileSync(full, 'utf8') === built.content;
-    } catch { /* 没有同名件，按新投递处理 */ }
+    let existing = '';
+    try { existing = io.readFileSync(full, 'utf8'); } catch { existing = ''; }
+    if (existing !== '') {
+      const prev = parseRelayBlockMeta(existing);
+      if (prev.msgId !== '') {
+        built = buildOnce(prev.msgId, prev.shortId || shortIdOf(prev.msgId));
+      }
+      deduped = existing === built.content;
+    }
+    if (!deduped) {
+      // 原件投出后会被移进 delivered/，此时目录里已无同名件；靠台账认出「同一件刚投过」，
+      // 复用它的 id（回信仍指第一条）并保持 0.6.8 的 30 秒去重语义（设计稿 §5 判据 ⓪）。
+      const nowMs = Date.now();
+      const hit = readReplyIndex(stateDir).rows.find((row) => row
+        && row.base === built.base
+        && row.relName === built.relName
+        && row.dirKey === dirKeyOf(route.dir)
+        && Number.isFinite(Date.parse(row.at))
+        && nowMs - Date.parse(row.at) < DEDUPE_WINDOW_MS);
+      if (hit && typeof hit.msgId === 'string' && hit.msgId !== '') {
+        built = buildOnce(hit.msgId, hit.shortId || shortIdOf(hit.msgId));
+        deduped = true;
+      }
+    }
 
     if (!deduped) {
       try {

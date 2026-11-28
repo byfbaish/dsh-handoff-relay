@@ -2,7 +2,7 @@
 
 # dsh-handoff-relay
 
-Current version **0.6.7** — see [CHANGELOG.md](CHANGELOG.md) for the full list of
+Current version **0.6.9** — see [CHANGELOG.md](CHANGELOG.md) for the full list of
 changes since 0.5.0.
 
 A dependency-free plugin that watches one or more directories and sends exactly
@@ -25,7 +25,7 @@ This plugin is one of three projects that work together.
 ```mermaid
 graph LR
   ID["dsh-identity-resolve 0.1.0<br/>identity resolver — single source of truth"]
-  RL["dsh-handoff-relay 0.6.7<br/>dir watch → one notification"]
+  RL["dsh-handoff-relay 0.6.9<br/>dir watch → one notification"]
   HOST["DS-Bot (upstream, third party)<br/>bots / rooms / sessions / plugin hook"]
   ID -->|"address semantics<br/>&lt;Room&gt;:&lt;Bot&gt; · &lt;Bot&gt;@main<br/>E_ADDR_INVALID · E_SESSION_UNRECORDED"| RL
   HOST --- RL
@@ -198,6 +198,22 @@ Hence the name: a relay does not produce messages and does not decide who should
 
 The full design rationale is in [`docs/why-relay.md`](./docs/why-relay.md).
 
+## Known limitations (reply path, 0.6.9)
+
+- **The reply index lives in one `stateDir`.** Each profile / instance keeps its own
+  `reply-index.jsonl`. A reply whose `In-Reply-To` was minted in another instance's
+  `stateDir` is treated as unknown and goes to the address written in the piece;
+  **cross-instance reply routing is not guaranteed**.
+- **The index is a cache, not a record of record.** Delete it by hand and old pieces stay
+  readable, but their `Relay-Msg-Id` no longer resolves — delivery falls back to the
+  address and writes a `reply-warn reason=unknown-in-reply-to` line.
+- **Ids are only as unique as one process's clock.** Inside one `stateDir` a single
+  process mints monotonic ids and avoids ids already in its own index; two instances
+  minting the same base in the same millisecond can still collide, and a hand-edited index
+  loses that guard.
+- **`replyNotice = false` gives up the return path** for those pieces: no credential
+  block, so no `In-Reply-To` handling — reply by address.
+
 ## Install
 
 `dsh-handoff-relay` is a plugin bundle for a DSH profile. It has no runtime
@@ -272,16 +288,16 @@ append the tag shown below — the repository's Releases page stays authoritativ
 after a new release, use the latest tag listed there.
 
 ```bash
-dsh plugin --profile desktop add github:byfbaish/dsh-handoff-relay#v0.6.7
+dsh plugin --profile desktop add github:byfbaish/dsh-handoff-relay#v0.6.9
 ```
 
 Or, from npm:
 
 ```bash
-npm i dsh-handoff-relay@0.6.7
+npm i dsh-handoff-relay@0.6.9
 ```
 
-0.4.0 is not usable (its settings card never appears). Install 0.6.7 — or at
+0.4.0 is not usable (its settings card never appears). Install 0.6.9 — or at
 least 0.5.0 if you need an older behaviour — see `CHANGELOG.md` for what changed
 between them.
 

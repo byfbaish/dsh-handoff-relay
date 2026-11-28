@@ -2,7 +2,7 @@
 
 # dsh-handoff-relay
 
-当前版本 **0.6.7** —— 0.5.0 以来的完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **0.6.9** —— 0.5.0 以来的完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个零依赖插件：监控一个或多个目录，当目录里的文件被判定为「已完成」时，
 向该目录对应的目标会话发送恰好一条通知。
@@ -20,7 +20,7 @@
 ```mermaid
 graph LR
   ID["dsh-identity-resolve 0.1.0<br/>身份解析 — 唯一真源"]
-  RL["dsh-handoff-relay 0.6.7<br/>目录监听 → 一条通知"]
+  RL["dsh-handoff-relay 0.6.9<br/>目录监听 → 一条通知"]
   HOST["DS-Bot（上游，第三方）<br/>Bot / 群 / 会话 / 插件注入点"]
   ID -->|"地址语义<br/>群名:Bot · Bot@主身<br/>E_ADDR_INVALID · E_SESSION_UNRECORDED"| RL
   HOST --- RL
@@ -146,6 +146,19 @@ watch、找的是什么标题、命中几条（有歧义时列出候选）。**�
 
 完整设计随想：[`docs/why-relay.md`](./docs/why-relay.md)。
 
+## 已知差异（回程，0.6.9）
+
+- **回程台账只有一份，在各自的 `stateDir` 里。** 每个 profile／实例各自维护
+  `reply-index.jsonl`。`In-Reply-To` 里的 id 若是在另一个实例的 `stateDir` 里发的，
+  这里查不到，按件内地址投递——**跨实例回程不保证**。
+- **台账是缓存，不是账本。** 手工删掉它，老件仍然可读，但件里的 `Relay-Msg-Id`
+  不再解析得到目标：投递退回「按地址投」，并落一行 `reply-warn reason=unknown-in-reply-to`。
+- **id 的唯一性只到「单进程单 `stateDir`」这一层。** 同一 `stateDir` 内由单进程单调
+  发放、并避让台账里已有的 id；两个实例在同一毫秒发出同一 base 仍可能撞，台账被手工
+  改过则这层兜底失效。
+- **`replyNotice = false` 等于放弃回程**：那些件没有凭据块，也就没有 `In-Reply-To`
+  处理，只能按地址回。
+
 ## 安装
 
 `dsh-handoff-relay` 是一个 DSH profile 的插件 bundle。它没有任何运行时依赖，
@@ -213,16 +226,16 @@ dsh plugin --profile desktop add github:byfbaish/dsh-handoff-relay
 要固定某个版本就带下面的 tag，但以仓库 Releases 页为准：发版后取那里当前最新的 tag。
 
 ```bash
-dsh plugin --profile desktop add github:byfbaish/dsh-handoff-relay#v0.6.7
+dsh plugin --profile desktop add github:byfbaish/dsh-handoff-relay#v0.6.9
 ```
 
 也可以用 npm 安装：
 
 ```bash
-npm i dsh-handoff-relay@0.6.7
+npm i dsh-handoff-relay@0.6.9
 ```
 
-0.4.0 不可用（设置卡缺入口）。当前版本 0.6.7；0.5.0 以来的全部变更见
+0.4.0 不可用（设置卡缺入口）。当前版本 0.6.9；0.5.0 以来的全部变更见
 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 卸载与查看状态
