@@ -14,6 +14,8 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5249,12 +5251,144 @@ for (const d of [dirA, dirB, dirC, dirD1, dirD2, dirE, ...extraDirs]) {
     assert.notEqual(later.shortId, a.shortId, '不同时刻的短号必须不同');
   });
 
+  // N3：机器专用行不进模型消息（文件里有，注入文本里没有）；面向模型的凭据行保留
+  const n3 = await r9Handler({ target: 'QA@主身', subject: 'N3 机器行', body: '@QA 机器行不该进消息', inReplyTo: m0.msgId }, { agent: { id: r9Dfy } });
+  const n3File = r9Text(n3);
+  await r9Drop(n3);
+  const n3Injected = r9Seen.filter((x) => x.text.includes('N3 机器行')).map((x) => x.text).slice(-1)[0] || '';
+  check('N3 机器行不进模型消息：件内有 4 行机器行，注入文本里一个都不出现（凭据三行保留）', () => {
+    for (const key of ['Relay-From-Session:', 'Relay-From-Address:', 'Relay-Declared-Address:', 'In-Reply-To:']) {
+      assert.ok(n3File.includes(key), `件内应带机器行 ${key}：${n3File.slice(0, 400)}`);
+      assert.equal(n3Injected.includes(key), false, `注入文本不得带机器行 ${key}：${n3Injected.slice(0, 600)}`);
+    }
+    // 凭据本身是要给模型看的：抄 Msg-Id 是回信的唯一入口。
+    assert.ok(n3Injected.includes('Relay-Msg-Id:'), `面向模型的凭据行必须保留：${n3Injected.slice(0, 600)}`);
+    assert.ok(n3Injected.includes('Relay-Short-Id:'), '短号行必须保留');
+    assert.ok(n3Injected.includes('Reply-To: relay:'), 'Reply-To: relay:<id> 必须保留');
+    assert.ok(n3Injected.includes('Relay-Depth:'), '深度行必须保留');
+  });
+
   r9Disp();
   if (r9PrevProfile === undefined) delete process.env.DSH_PROFILE_DIR;
   else process.env.DSH_PROFILE_DIR = r9PrevProfile;
 }
 
+// ===== N1：不带 inReplyTo 的调用，调用者可见结果与 0.6.8 逐字一致 =====
+// 限定域（项目总负责人裁定，不缩小）：所有不带 inReplyTo 的 relay_deliver 调用，不限「无发件会话」形态。
+// 基线只许取自 0.6.8 产物，禁止手写期望字符串、禁止用 0.6.9 自己生成。
+{
+  const sha256Of = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const n1Tgz = path.resolve('dsh-handoff-relay-0.6.8.tgz');
+  const n1TgzSha = '35288d7d54e097e345f4005422d690dc20b0eff994879bf32c819aa95b524887';
+  const n1IndexSha = 'a84894f168c8d4dd4f9b40e81db58942d9a723b6e757e4cbc058492328893adc';
+
+  const n1Root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-n1-'));
+  const n1Unpack = path.join(n1Root, 'pkg');
+  fs.mkdirSync(n1Unpack, { recursive: true });
+
+  check('N1 基线包：tgz 与包内 index.js 的 sha256 与裁定件一致（基线不是 0.6.9 自造）', () => {
+    assert.ok(fs.existsSync(n1Tgz), `缺少 0.6.8 基线包：${n1Tgz}`);
+    assert.equal(sha256Of(n1Tgz), n1TgzSha, 'tgz sha256 不符');
+    execFileSync('tar', ['-xzf', n1Tgz, '-C', n1Unpack], { stdio: 'ignore' });
+    assert.equal(sha256Of(path.join(n1Unpack, 'package', 'index.js')), n1IndexSha, '包内 index.js sha256 不符');
+  });
+
+  const n1StatePath = path.join(n1Root, 'state.json');
+  fs.writeFileSync(n1StatePath, JSON.stringify({
+    version: 1,
+    bots: {
+      'bot-dfy': { id: 'bot-dfy', name: '大肥鱼', sessionId: 'session-n1-dfy' },
+      'bot-qa': { id: 'bot-qa', name: 'QA', sessionId: 'session-n1-qa' },
+    },
+    rooms: {},
+  }, null, 2));
+  const n1Resolve = (addr) => {
+    if (addr === 'QA@主身') return { ok: true, kind: 'main', botId: 'bot-qa', botName: 'QA', id: 'session-n1-qa', sessionId: 'session-n1-qa', title: 'QA', aliasOfMain: false };
+    if (addr === 'DSH 插件组:QA') return { ok: true, kind: 'group', botId: 'bot-qa', botName: 'QA', id: 'session-n1-seg', sessionId: 'session-n1-seg', title: 'QA · DSH 插件组', roomName: 'DSH 插件组', aliasOfMain: false };
+    return undefined;
+  };
+  const n1Members = () => ({ roomName: 'DSH 插件组', roomId: 'room-1', total: 1, members: [{ botName: 'QA', address: 'DSH 插件组:QA', hasSegment: false }] });
+  const n1MakeDirs = (root, dirs) => {
+    for (const d of dirs) fs.mkdirSync(path.join(root, d), { recursive: true });
+    return { root, dirs };
+  };
+
+  // 每个实现各自一套根目录（未投递前的件路径会带根目录），比对前把根剥掉。
+  const n1Run = async (factory, root, args, exec, withRoutes = true) => {
+    fs.mkdirSync(root, { recursive: true });
+    const routes = withRoutes
+      ? [
+          { dir: path.join(root, 'to-parent'), targetIdentity: 'QA@主身', targetSessionId: '', targetTitle: '' },
+          { dir: path.join(root, 'to-group'), targetIdentity: 'DSH 插件组:QA', targetSessionId: '', targetTitle: '' },
+        ]
+      : [{ dir: path.join(root, 'to-parent'), targetIdentity: '不存在的目标@主身', targetSessionId: '', targetTitle: '' }];
+    n1MakeDirs(root, ['to-parent', 'to-group']);
+    const handler = factory({ routes, stateDir: path.join(root, 'st'), inlineMaxChars: 4000, resolveAddress: n1Resolve, statePath: n1StatePath, listMembers: n1Members });
+    let res;
+    try {
+      res = await handler(args, exec);
+    } catch (err) {
+      res = { __threw: String(err && err.name), __message: String(err && err.message), __type: 'throw' };
+    }
+    let piece = '';
+    if (res && res.ok && res.delivered) piece = fs.readFileSync(res.delivered, 'utf8');
+    const rootInJson = JSON.stringify(root).slice(1, -1);   // JSON 里的反斜杠是转义过的
+    return { res, piece, norm: JSON.stringify(res, null, 1).split(rootInJson).join('<ROOT>') };
+  };
+
+  const cases = [
+    { label: '无发件会话（exec 不带 agent id）', args: { target: 'QA@主身', subject: 'N1 无来源', body: '正文一行' }, exec: {} },
+    { label: '有发件会话', args: { target: 'QA@主身', subject: 'N1 有来源', body: '正文一行' }, exec: { agent: { id: 'session-n1-dfy' } } },
+    { label: '群目标且带 @', args: { target: 'DSH 插件组:QA', subject: 'N1 群件', mention: 'QA', body: '@QA 正文一行' }, exec: { agent: { id: 'session-n1-dfy' } } },
+    { label: '目标地址解析失败', args: { target: '张三@主身', subject: 'N1 坏地址', body: '正文' }, exec: {} },
+    { label: '同参重投（dedupe 分支）', args: { target: 'QA@主身', subject: 'N1 重投', body: '正文一行' }, exec: {}, rerun: true },
+  ];
+
+  {
+    const factory068 = (await import(pathToFileURL(path.join(n1Unpack, 'package', 'index.js')).href)).createRelayToolHandler;
+    const factory069 = createRelayToolHandler;
+    for (const c of cases) {
+      const oldRoot = path.join(n1Root, 'r-' + cases.indexOf(c) + '-old');
+      const curRoot = path.join(n1Root, 'r-' + cases.indexOf(c) + '-cur');
+      const a = await n1Run(factory068, oldRoot, c.args, c.exec);
+      const b = await n1Run(factory069, curRoot, c.args, c.exec);
+      if (c.rerun) {
+        const a2 = await n1Run(factory068, oldRoot, c.args, c.exec);
+        const b2 = await n1Run(factory069, curRoot, c.args, c.exec);
+        check(`N1 逐字一致：${c.label}（第二次调用同样比）`, () => {
+          assert.equal(a2.norm, b2.norm, `第二次返回不同：\n068=${a2.norm}\n069=${b2.norm}`);
+        });
+      }
+      check(`N1 逐字一致：${c.label}`, () => {
+        assert.equal(a.norm, b.norm, `调用者可见结果不同：\n068=${a.norm}\n069=${b.norm}`);
+      });
+    }
+    // 件内容逐字一致只在「无发件会话」形态成立：0.6.9 对可解析来源会补凭据块（是设计意图，不是回退）。
+    const oldNoSrc = await n1Run(factory068, path.join(n1Root, 'p-old'), { target: 'QA@主身', subject: 'N1 件字节', body: '正文一行' }, {});
+    const curNoSrc = await n1Run(factory069, path.join(n1Root, 'p-cur'), { target: 'QA@主身', subject: 'N1 件字节', body: '正文一行' }, {});
+    check('N1 件内容：无发件会话时 0.6.9 与 0.6.8 逐字一致（不新增任何行）', () => {
+      assert.equal(curNoSrc.piece.includes('Relay-Msg-Id'), false, '无来源时不得写凭据行');
+      assert.equal(curNoSrc.piece, oldNoSrc.piece, `件内容不同：\n068=${oldNoSrc.piece}\n069=${curNoSrc.piece}`);
+    });
+    const oldSrc = await n1Run(factory068, path.join(n1Root, 's-old'), { target: 'QA@主身', subject: 'N1 件字节', body: '正文一行' }, { agent: { id: 'session-n1-dfy' } });
+    const curSrc = await n1Run(factory069, path.join(n1Root, 's-cur'), { target: 'QA@主身', subject: 'N1 件字节', body: '正文一行' }, { agent: { id: 'session-n1-dfy' } });
+    check('N1 件内容：有发件会话时只多出凭据块，其余逐字一致（Diff 面收敛）', () => {
+      const strip = (t) => t.replace(/<!-- relay-notice begin -->[\s\S]*?<!-- relay-notice end -->/, '<!-- NOTICE -->');
+      assert.equal(strip(curSrc.piece), strip(oldSrc.piece), `除提示段外件内容不同：\n068=${oldSrc.piece}\n069=${curSrc.piece}`);
+      assert.ok(curSrc.piece.includes('Relay-Msg-Id: '), '有来源时必须带凭据');
+    });
+    // 无路由分支：两条路径都必须给同一个 E_NO_ROUTE 结果
+    const noRouteOld = await n1Run(factory068, path.join(n1Root, 'nr-old'), { target: 'QA@主身', subject: 'N1 无路由', body: '正文' }, {}, false);
+    const noRouteCur = await n1Run(factory069, path.join(n1Root, 'nr-cur'), { target: 'QA@主身', subject: 'N1 无路由', body: '正文' }, {}, false);
+    check('N1 无路由：0.6.9 返回码与 0.6.8 逐字一致（E_NO_ROUTE）', () => {
+      assert.equal(noRouteCur.norm, noRouteOld.norm, `无路由结果不同：\n068=${noRouteOld.norm}\n069=${noRouteCur.norm}`);
+      assert.equal(noRouteCur.res.code, 'E_NO_ROUTE');
+    });
+  }
+}
+
 console.log('\n===== 自测汇总 =====');
+
 for (const r of results) console.log(r);
 console.log(`TOTAL: ${results.length - failed}/${results.length} PASS`);
 console.log(failed === 0 ? 'RESULT: PASS' : 'RESULT: FAIL');

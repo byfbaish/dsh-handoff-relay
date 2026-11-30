@@ -106,6 +106,10 @@ watch、找的是什么标题、命中几条（有歧义时列出候选）。**�
 | `subject` | 是 | 单行标题，≤120 字符；同一目标下它参与幂等键 |
 | `body` | 是 | 要交的正文，无字符上限，护栏 1 MiB（1,048,576 字节），禁 NUL |
 | `kind` | 否 | `ASK`／`NOTICE`／`REPORT`／`OK`／`RED`，缺省 `REPORT` |
+| `inReplyTo` | 否 | 回程用：填要回的那件的 `Relay-Msg-Id`（也接受 `Reply-To: relay:<id>` 原样粘贴）或 `Relay-Short-Id`；**缺省＝不带**，即和 0.6.8 完全一样的一次新投递 |
+| `mention` | 否 | 群地址要过 @ 闸时的收件人名字（`@` 由工具补，正文里含 `@<名字>` 亦可）；缺省不参与 |
+
+`inReplyTo` 的默认值就是空：不传它时，0.6.9 的调用者可见结果与 0.6.8 逐字一致（件内也不会多出任何凭据行）。传了但查不到对应件时不会丢件，按原地址照投并在 `relay.log` 记 `reply-warn reason=unknown-in-reply-to`；查到则改道给原件的发件会话，并记 `reason=target-override`。
 
 返回 `{ ok, code, reason, field, message, delivered, target, targetTitle, deduped, inlined }`：`delivered` 是落到 watch 目录的绝对路径，`deduped: true` 表示同参数重复调用、没有再次投递。预期失败不抛异常，直接回 `code`（`E_ADDR_INVALID`／`E_SESSION_UNRECORDED`／`E_ARGS_INVALID`／`E_BODY_TOO_LARGE`／`E_NO_ROUTE`／`E_DELIVER_FAILED`／`E_MENTION_REQUIRED`／`E_MENTION_NOT_IN_BODY`／`E_MENTION_UNKNOWN`／`E_MENTION_FULLWIDTH`）。群地址缺 @ 或 @ 的人不在本群名单上时直接拒投，不会静默落盘。
 

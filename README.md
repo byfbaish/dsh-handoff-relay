@@ -166,6 +166,10 @@ A single hand-off is now also a tool: instead of dropping a file into a watched 
 | `subject` | yes | single-line title, ≤120 chars; part of the idempotency key |
 | `body` | yes | the content, no character cap, 1 MiB (1,048,576 bytes) guard, NUL forbidden |
 | `kind` | no | `ASK` / `NOTICE` / `REPORT` / `OK` / `RED`, defaults to `REPORT` |
+| `inReplyTo` | no | reply path: the `Relay-Msg-Id` of the piece you answer (a pasted `Reply-To: relay:<id>` or a `Relay-Short-Id` also works); **omitted by default**, which is exactly a 0.6.8-style new delivery |
+| `mention` | no | recipient name for the @ gate on group targets; the `@` is added by the tool (a literal `@<name>` in the body works too) |
+
+`inReplyTo` defaults to empty: without it, a 0.6.9 call returns byte-for-byte what 0.6.8 returned (and the piece gains no credential lines). If it is given but no matching piece is on record, nothing is lost — the piece goes to the declared address and `relay.log` gets `reply-warn reason=unknown-in-reply-to`; if it matches, delivery is redirected to the original sender's session with `reason=target-override`.
 
 It returns `{ ok, code, reason, field, message, delivered, target, targetTitle, deduped, inlined }`; `delivered` is the absolute path inside the watch directory and `deduped: true` means the same arguments were delivered before. Expected failures are returned, not thrown (`E_ADDR_INVALID`, `E_SESSION_UNRECORDED`, `E_ARGS_INVALID`, `E_BODY_TOO_LARGE`, `E_NO_ROUTE`, `E_DELIVER_FAILED`, `E_MENTION_REQUIRED`, `E_MENTION_NOT_IN_BODY`, `E_MENTION_UNKNOWN`, `E_MENTION_FULLWIDTH`). A group target whose body has no usable @, or whose @ is not a member of that room, is refused instead of silently written.
 
