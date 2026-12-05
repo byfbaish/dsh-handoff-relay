@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, scheduleStartupRescans, scheduleBacklogRetries, rescanWithoutStartup, BACKLOG_RETRY_DELAYS_MS, BACKLOG_RETRY_WINDOW_MS, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
+import { apply, scheduleStartupRescans, scheduleBacklogRetries, rescanWithoutStartup, isPendingInbox, rejectPendingOnExhaust, BACKLOG_RETRY_DELAYS_MS, BACKLOG_RETRY_WINDOW_MS, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
 import { describeSourceBySession } from './identity.js';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -2030,6 +2030,54 @@ const p9WithProfile = (root) => {
     rescanWithoutStartup(listFiles, consider)();
     assert.deepEqual(calls, [['a.done', undefined], ['b.done', undefined]]);
   });
+
+  // QA F3：pending 判据不看 mtime；耗尽逐件拒收且幂等
+  check('REL-10W F3 pending 判定不看 mtime：未投过的旧件算待投，已投过/失败/拒收不算', () => {
+    assert.equal(isPendingInbox({ exists: true, verdict: null }), true, '未投过的旧件（无 dedupe 命中）必须算待投');
+    assert.equal(isPendingInbox({ exists: true, verdict: { reason: '重复(内容)' } }), false, 'digest 已投过才算重复');
+    assert.equal(isPendingInbox({ exists: true, failed: true }), false);
+    assert.equal(isPendingInbox({ exists: true, rejected: true }), false);
+    assert.equal(isPendingInbox({ exists: false }), false);
+  });
+  check('REL-10W F3 耗尽逐件拒收且幂等：两件各拒一次，再跑计 0', () => {
+    const rejected = new Set();
+    const calls = [];
+    const rejectOne = (r) => { calls.push(r); rejected.add(r); return true; };
+    const isPending = (r) => !rejected.has(r);
+    assert.equal(rejectPendingOnExhaust(['a.done', 'b.done'], isPending, rejectOne), 2);
+    assert.deepEqual(calls, ['a.done', 'b.done']);
+    assert.equal(rejectPendingOnExhaust(['a.done', 'b.done'], isPending, rejectOne), 0);
+  });
+}
+
+// 2d) CARD-REL-10W-01 F3 回归：启动扫描不得把「digest 未投过」的旧件当历史件排除
+{
+  const dir = tmp();
+  const oldName = 'f3-old.done';
+  const oldPath = path.join(dir, oldName);
+  fs.writeFileSync(oldPath, 'backlog\n<!-- DONE -->\n');
+  const past = Math.floor(Date.now() / 1000) - 3600;   // 1 小时前：比 lastDeliveredAt 早
+  fs.utimesSync(oldPath, past, past);
+  // 播一条「另一件已投」的台账：lastDeliveredAt = 现在 > 旧件 mtime，正是 0.6.10 误判现场
+  const stDir = path.join(suiteProfileRoot, 'dsh-handoff-relay');
+  fs.mkdirSync(stDir, { recursive: true });
+  const seeded = {
+    [dirKey(dir)]: {
+      [path.resolve(path.join(dir, 'already-delivered.done'))]: {
+        size: 1, mtimeMs: Date.now(), contentHash: 'a'.repeat(64), at: new Date().toISOString(),
+      },
+    },
+  };
+  fs.writeFileSync(path.join(stDir, 'dedupe.json'), JSON.stringify(seeded), 'utf8');
+  const calls = [];
+  // 全新模块实例：内存里的判重表看不到刚播下的条目
+  const mod = await import(new URL(`./index.js?f3=${Date.now()}`, import.meta.url).href);
+  const disp = mod.apply(makeCtx(calls), { watches: [{ dir, targetSessionId: 'F3-T' }], stableMs: 60 });
+  await sleep(250);
+  check('REL-10W F3：mtime 早于 lastDeliveredAt 但 digest 未投过 → 启动扫描仍投出（不再静默跳过）', () => {
+    assert.equal(calls.length, 1, `期望投出 1 次，实际 ${calls.length}（0 = 又被判「启动前旧文件」）`);
+  });
+  disp();
 }
 
 // 3) 设置卡回写：只替换 relay 条目的 watches 块，其余逐字保留；解析回来深比较相等

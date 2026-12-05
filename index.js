@@ -574,7 +574,11 @@ function skipDuplicate(ctx, stateDir, watchDir, relName, verdict) {
   relayLog(ctx, stateDir, 'info', `去重跳过 target=${dirKeyOf(watchDir)} file=${path.basename(relName)} digest=${digest} 原因=${reason}`);
 }
 
-/** 启动扫描基准：mtime 必须晚于该 dir 最后一次成功投递时刻，而不是本次启动时刻。 */
+/**
+ * 启动扫描基准：mtime 是否晚于该 dir 最后一次成功投递。
+ * CARD-REL-10W-01 F3 后此值**只用于日志说明**，不再作为排除待投件的依据——
+ * 积压件天生早于最后一次投递，是否待投一律由 dedupe digest 判定（见 isPendingInbox）。
+ */
 function isStartupNew(ctx, stateDir, watchDir, relName, state, onFirstRun) {
   const reg = loadDedupeRegistry(ctx, stateDir);
   const bucket = dirEntriesOf(reg, watchDir);
@@ -584,8 +588,6 @@ function isStartupNew(ctx, stateDir, watchDir, relName, state, onFirstRun) {
   }
   const last = lastDeliveredAtMs(bucket);
   if (last === null || state.mtimeMs > last) return true;
-  const digest = contentHashOfFile(path.join(watchDir, relName)).slice(0, 12) || 'unreadable';
-  relayLog(ctx, stateDir, 'info', `去重跳过 target=${dirKeyOf(watchDir)} file=${path.basename(relName)} digest=${digest} 原因=启动前旧文件(mtime<=lastDeliveredAt)`);
   return false;
 }
 
@@ -1327,9 +1329,34 @@ export function scheduleStartupRescans(options) {
 }
 
 /**
- * CARD-REL-10W-01（QA F2）：补投重扫必须不带 startup 语义。
- * `consider(rel, true)` 会走 isStartupNew：同一轮里第 1 件投出后 entry.at=now，其余积压件 mtime 更早，
- * 被判「启动前旧文件」并 startupOld.add，之后连 fs 事件都不再处理 → 既不投出也不 rejected。
+ * CARD-REL-10W-01 F3：清单里的一件是否「待投」。判据只有三条——文件在目录、未被判失败/拒收、
+ * dedupe 台账里没有同 contentHash 的已投记录。**与 mtime 无关**：积压件天生早于最后一次投递，
+ * 「mtime ≤ lastDeliveredAt」不能当「已投过」的证据（0.6.10 真机 4 件就是被这条判丢的）。
+ */
+export function isPendingInbox({ exists = true, failed = false, rejected = false, verdict = null } = {}) {
+  if (!exists) return false;
+  if (failed || rejected) return false;
+  if (verdict) return false;
+  return true;
+}
+
+/**
+ * CARD-REL-10W-01 F3：重试耗尽时逐件拒收（幂等：已拒收的件下次不再计）。
+ * 返回本次成功写拒绝件的件数。
+ */
+export function rejectPendingOnExhaust(files, isPending, rejectOne) {
+  let n = 0;
+  for (const rel of files) {
+    if (!isPending(rel)) continue;
+    if (rejectOne(rel)) n += 1;
+  }
+  return n;
+}
+
+/**
+ * CARD-REL-10W-01（QA F2）：补投重扫不带 startup 语义。
+ * F3 之后启动扫描本身也不再排除未投过的旧件；这里仍用非 startup 入口，
+ * 是为了让补投直接按待投处理（避免同一快照再排一次 stable timer 的语义纠缠）。
  */
 export function rescanWithoutStartup(listFiles, consider) {
   return () => { for (const rel of listFiles()) consider(rel); };
@@ -1649,7 +1676,7 @@ async function mountSettingsCard(ctx, configWatches, stateDir) {
  */
 function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deliveredRoot, stateDir, fromRole = '') {
   const pending = new Map();   // relName → { size, mtimeMs, sig, timer }；不轮询
-  const startupOld = new Set(); // 启动扫描判为旧文件的 relName|sig，防止同快照后续事件再次投递
+
   let firstRunNoted = false;
   let closed = false;
   let watcher;
@@ -2109,8 +2136,6 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
     try { st = fs.statSync(full); } catch { return; }   // 删除事件 / 临时文件
     if (!st.isFile()) return;
     const sig = `${st.size}:${st.mtimeMs}`;
-    const key = `${relName}|${sig}`;
-    if (startupOld.has(key)) return;
     if (isFailedSnapshot(relName, { mtimeMs: st.mtimeMs, size: st.size })) { skipFailed(relName); return; }
     if (isRejectedSnapshot(relName, { mtimeMs: st.mtimeMs, size: st.size })) return;   // 已拒绝过的同快照不再重判
     const verdict = dedupeVerdict(ctx, stateDir, watchDir, relName, { size: st.size, mtimeMs: st.mtimeMs });
@@ -2123,8 +2148,9 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
       firstRunNoted = true;
       relayLog(ctx, stateDir, 'info', `[${PLUGIN_NAME}] 去重表无 ${watchDir} 记录，首次运行全部视为新`);
     })) {
-      startupOld.add(key);
-      return;
+      // CARD-REL-10W-01 F3：mtime ≤ 最后投递时刻不是「已投过」的证据——积压件天生比最后一次投递早。
+      // dedupeVerdict 已先行判重：能走到这里说明该 digest 未投过 ⇒ 仍按待投处理，不得从 pending 摘掉。
+      relayLog(ctx, stateDir, 'info', `[${PLUGIN_NAME}] 启动扫描：${relName} mtime 早于最后投递时刻，但 digest 未投过，按待投处理（dir=${watchDir}）`);
     }
 
     let state = pending.get(relName);
@@ -2174,9 +2200,12 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
   const isPendingFile = (rel) => {
     const st = stateOfFile(rel);
     if (!st) return false;
-    if (isFailedSnapshot(rel, st)) return false;
-    if (isRejectedSnapshot(rel, st)) return false;
-    return dedupeVerdict(ctx, stateDir, watchDir, rel, st) === null;
+    return isPendingInbox({
+      exists: true,
+      failed: isFailedSnapshot(rel, st),
+      rejected: isRejectedSnapshot(rel, st),
+      verdict: dedupeVerdict(ctx, stateDir, watchDir, rel, st),
+    });
   };
   const hasPendingFiles = () => listFiles().some(isPendingFile);
   // 停机期间留下的文件：启动后扫一遍，只捞 mtime 晚于该 dir 最后一次成功投递的文件。
@@ -2201,11 +2230,7 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
         rescanOnce: rescanWithoutStartup(listFiles, consider),
         hasPending: hasPendingFiles,
         onExhausted: () => {
-          let rejected = 0;
-          for (const rel of listFiles()) {
-            if (!isPendingFile(rel)) continue;
-            if (rejectUnloaded(rel)) rejected += 1;
-          }
+          const rejected = rejectPendingOnExhaust(listFiles(), isPendingFile, rejectUnloaded);
           log(ctx, 'warn', `[${PLUGIN_NAME}] ${label} 重试 30 分钟（60s×30）仍解析不到目标，已拒收 ${rejected} 件（dir=${watchDir}）`);
           relayLog(ctx, stateDir, 'warn', `[${PLUGIN_NAME}] retry-exhausted dir=${watchDir} rejected=${rejected}`);
         },
