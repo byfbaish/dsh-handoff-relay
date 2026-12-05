@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, scheduleStartupRescans, scheduleBacklogRetries, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
+import { apply, scheduleStartupRescans, scheduleBacklogRetries, rescanWithoutStartup, BACKLOG_RETRY_DELAYS_MS, BACKLOG_RETRY_WINDOW_MS, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
 import { describeSourceBySession } from './identity.js';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -1959,6 +1959,76 @@ const p9WithProfile = (root) => {
       'rescan-once', 'retry#3 not-found',
     ]);
     assert.equal(c.exhausted, 1);
+  });
+
+  // QA F1：末拍延迟 == windowMs，定时器只会晚到；守卫不得把末拍整拍跳过
+  check('REL-10W 末拍=窗口且晚到 1ms：仍走满全部拍、retry#N 存在、onExhausted=1', () => {
+    const timers = [];
+    const lines = [];
+    let t = 0;
+    let exhausted = 0;
+    const delays = [1000, 2000];
+    scheduleBacklogRetries({
+      dir: 'D:\\demo',
+      delays,
+      windowMs: 2000,
+      describeOnce: () => false,
+      rescanOnce: () => {},
+      hasPending: () => true,
+      onExhausted: () => { exhausted += 1; },
+      logOnce: (n, result) => lines.push(`retry#${n} ${result}`),
+      setTimer: (fn, ms) => { timers.push({ fn, due: ms }); return fn; },
+      clearTimer: () => {},
+      now: () => t,
+    });
+    for (const { fn, due } of timers) { t = due + 1; fn(); }
+    assert.deepEqual(lines, ['retry#1 not-found', 'retry#2 not-found']);
+    assert.equal(exhausted, 1);
+  });
+
+  // QA F1 现场口径：30 拍走满，末拍为 retry#30，耗尽一次
+  check('REL-10W 30 拍走满：末行 retry#30 not-found、onExhausted=1（末拍不因窗口被跳过）', () => {
+    const timers = [];
+    const lines = [];
+    let t = 0;
+    let exhausted = 0;
+    scheduleBacklogRetries({
+      dir: 'D:\\demo',
+      describeOnce: () => false,
+      rescanOnce: () => {},
+      hasPending: () => true,
+      onExhausted: () => { exhausted += 1; },
+      logOnce: (n, result) => lines.push(`retry#${n} ${result}`),
+      setTimer: (fn, ms) => { timers.push({ fn, due: ms }); return fn; },
+      clearTimer: () => {},
+      now: () => t,
+    });
+    assert.equal(timers.length, 30);
+    for (const { fn, due } of timers) { t = due + 1; fn(); }
+    assert.equal(lines.length, 30);
+    assert.equal(lines[29], 'retry#30 not-found');
+    assert.equal(exhausted, 1);
+  });
+
+  check('REL-10W 节拍常量锁定：60s×30，末拍 == 窗口 30 分钟', () => {
+    assert.equal(BACKLOG_RETRY_DELAYS_MS.length, 30);
+    assert.equal(BACKLOG_RETRY_DELAYS_MS[0], 60000);
+    assert.equal(BACKLOG_RETRY_DELAYS_MS[29], 1800000);
+    assert.equal(BACKLOG_RETRY_WINDOW_MS, 1800000);
+    assert.equal(BACKLOG_RETRY_DELAYS_MS[29], BACKLOG_RETRY_WINDOW_MS);
+  });
+
+  // QA F2：补投重扫不带 startup 语义，多件不会被「启动前旧文件」静默跳过
+  check('REL-10W 补投重扫：两件都处理，第 1 件投出后第 2 件不被跳过（无 startup 标记）', () => {
+    const files = ['a.done', 'b.done'];
+    const calls = [];
+    const listFiles = () => files.slice();
+    const consider = (rel, startup) => {
+      calls.push([rel, startup]);
+      if (rel === 'a.done') files.splice(files.indexOf(rel), 1);   // 模拟第 1 件投出后被搬走
+    };
+    rescanWithoutStartup(listFiles, consider)();
+    assert.deepEqual(calls, [['a.done', undefined], ['b.done', undefined]]);
   });
 }
 

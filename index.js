@@ -53,8 +53,8 @@ const MAX_SCAN_WINDOW_MS = 21000;
 // 保证「会话加载后 ≤60s 自动补投」；上限 30 分钟（30 次），加载成功或目录清空即停，耗尽逐件写 rejected 留痕。
 const BACKLOG_RETRY_INTERVAL_MS = 60000;
 const BACKLOG_RETRY_MAX_ATTEMPTS = 30;
-const BACKLOG_RETRY_DELAYS_MS = Array.from({ length: BACKLOG_RETRY_MAX_ATTEMPTS }, (_, i) => (i + 1) * BACKLOG_RETRY_INTERVAL_MS);
-const BACKLOG_RETRY_WINDOW_MS = BACKLOG_RETRY_MAX_ATTEMPTS * BACKLOG_RETRY_INTERVAL_MS;
+export const BACKLOG_RETRY_DELAYS_MS = Array.from({ length: BACKLOG_RETRY_MAX_ATTEMPTS }, (_, i) => (i + 1) * BACKLOG_RETRY_INTERVAL_MS);
+export const BACKLOG_RETRY_WINDOW_MS = BACKLOG_RETRY_MAX_ATTEMPTS * BACKLOG_RETRY_INTERVAL_MS;
 export const SETTINGS_NS = 'dsh-handoff-relay';
 
 // P22b：宿主只为带 .volatile() 的 Config 字段出设置表单，也只接受这些路径写回。
@@ -1327,6 +1327,15 @@ export function scheduleStartupRescans(options) {
 }
 
 /**
+ * CARD-REL-10W-01（QA F2）：补投重扫必须不带 startup 语义。
+ * `consider(rel, true)` 会走 isStartupNew：同一轮里第 1 件投出后 entry.at=now，其余积压件 mtime 更早，
+ * 被判「启动前旧文件」并 startupOld.add，之后连 fs 事件都不再处理 → 既不投出也不 rejected。
+ */
+export function rescanWithoutStartup(listFiles, consider) {
+  return () => { for (const rel of listFiles()) consider(rel); };
+}
+
+/**
  * CARD-REL-10W-01：目标会话未加载时的固定节拍重试（21s 启动窗口之后的兜底；默认 60s×30）。
  * 每次到点先问会话是否已加载（describeOnce），再对目录内件重扫一次（rescanOnce 内部会重投）；
  * 「已加载」或「目录里没有待投件」（hasPending()===false）即停；末次仍不成功 → onExhausted()。
@@ -1348,7 +1357,9 @@ export function scheduleBacklogRetries(options) {
     const n = i + 1;
     timers.push(setTimer(() => {
       if (done) return;
-      if (now() - startedAt > windowMs) { done = true; return; }
+      // QA F1：末拍延迟 == windowMs，定时器只会晚不会早；守卫若对末拍也生效，第 N 拍会被整拍跳过，
+      // onExhausted 永不执行。末拍必须放行，窗口只约束「提前到点」的中间拍。
+      if (n < attempts && now() - startedAt > windowMs) { done = true; return; }
       const ok = describeOnce();
       rescanOnce();
       logOnce(n, ok ? 'resolved' : 'not-found');
@@ -2187,7 +2198,7 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
       backlogs = scheduleBacklogRetries({
         dir: watchDir,
         describeOnce: () => describeTargetNow(ctx, target).ok,
-        rescanOnce: () => { for (const rel of listFiles()) consider(rel, true); },
+        rescanOnce: rescanWithoutStartup(listFiles, consider),
         hasPending: hasPendingFiles,
         onExhausted: () => {
           let rejected = 0;
