@@ -49,6 +49,10 @@ export const PROBE_ROUTE_PATH = '/handoff-relay/probe';
 const RETRY_DELAYS_MS = [1000, 5000, 15000];
 const MAX_SCAN_ATTEMPTS = 3;
 const MAX_SCAN_WINDOW_MS = 21000;
+// CARD-REL-10W-01：21s 启动窗口外目标会话仍可能未加载（懒加载）。有积压件时按长退避继续重试，
+// 上限 30 分钟；加载成功或目录清空即停，耗尽逐件写 rejected 留痕。
+const BACKLOG_RETRY_DELAYS_MS = [60000, 120000, 300000, 900000, 1800000];
+const BACKLOG_RETRY_WINDOW_MS = 30 * 60000;
 export const SETTINGS_NS = 'dsh-handoff-relay';
 
 // P22b：宿主只为带 .volatile() 的 Config 字段出设置表单，也只接受这些路径写回。
@@ -1321,6 +1325,43 @@ export function scheduleStartupRescans(options) {
 }
 
 /**
+ * CARD-REL-10W-01：目标会话未加载时的长退避重试（21s 启动窗口之后的兜底）。
+ * 每次到点先问会话是否已加载（describeOnce），再对目录内件重扫一次（rescanOnce 内部会重投）；
+ * 「已加载」或「目录里没有待投件」（hasPending()===false）即停；末次仍不成功 → onExhausted()。
+ * 总窗口默认 30 分钟。返回 { cancel }。
+ */
+export function scheduleBacklogRetries(options) {
+  const {
+    dir, describeOnce, rescanOnce, hasPending = () => true, onExhausted = () => {},
+    logOnce = () => {}, delays = BACKLOG_RETRY_DELAYS_MS, windowMs = BACKLOG_RETRY_WINDOW_MS,
+    now = () => Date.now(),
+    setTimer = (fn, ms) => { const t = setTimeout(fn, ms); if (t && typeof t.unref === 'function') t.unref(); return t; },
+    clearTimer = (t) => clearTimeout(t),
+  } = options || {};
+  const timers = [];
+  let done = false;
+  const startedAt = now();
+  const attempts = delays.length;
+  delays.forEach((delay, i) => {
+    const n = i + 1;
+    timers.push(setTimer(() => {
+      if (done) return;
+      if (now() - startedAt > windowMs) { done = true; return; }
+      const ok = describeOnce();
+      rescanOnce();
+      logOnce(n, ok ? 'resolved' : 'not-found');
+      if (ok || !hasPending()) {
+        done = true;
+        for (const t of timers) clearTimer(t);
+        return;
+      }
+      if (n === attempts) { done = true; onExhausted(); }
+    }, delay));
+  });
+  return { cancel: () => { done = true; for (const t of timers) clearTimer(t); } };
+}
+
+/**
  * P11 A：设置卡的 Host 侧胶水。
  * 卡片只作编辑通道；cordis.patch.yml 的 config.watches 仍是唯一运行时真相。
  * 这里只提供：yml 块解析/写回（纯函数，便于单测）+ 注册与 observe 的挂载。
@@ -1600,10 +1641,12 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
   let closed = false;
   let watcher;
   let rescans = null;
+  let backlogs = null;
   function dispose() {
     if (closed) return;
     closed = true;
     if (rescans) rescans.cancel();
+    if (backlogs) backlogs.cancel();
     if (watcher) { try { watcher.close(); } catch { /* ignore */ } }
     for (const state of pending.values()) clearTimeout(state.timer);
     pending.clear();
@@ -1763,6 +1806,33 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
     const msg = `${PLUGIN_NAME} watch-reject target=${relName} dir=${watchDir} reason=${reasonCode}`;
     log(ctx, 'warn', msg);
     relayLog(ctx, stateDir, 'warn', msg);
+  }
+
+  /** CARD-REL-10W-01：长退避耗尽仍解析不到目标 → 写拒绝件并记台账（沿用既有 rejected 机制，原因码独立）。 */
+  function rejectUnloaded(relName) {
+    const st = stateOfFile(relName);
+    if (!st) return false;
+    const full = path.join(watchDir, relName);
+    const text = [
+      '投递被拒：本件在目录里等了 30 分钟，目标会话仍未加载（agent-not-loaded）。',
+      '原因码：AGENT_NOT_LOADED_TIMEOUT',
+      '原文件仍留原地，本拒绝件只作留痕。目标会话加载后：删掉本拒绝件、把原件按原样重放即可重投（内容不变会被去重拦，改内容后再投）。',
+    ].join('\n') + '\n';
+    try {
+      fs.writeFileSync(`${full}${REJECTED_SUFFIX}`, text, 'utf8');
+    } catch (err) {
+      log(ctx, 'warn', `[${PLUGIN_NAME}] ${label} 写拒绝件失败：${String(err)}（dir=${watchDir}）`);
+      return false;
+    }
+    rememberRejected(ctx, stateDir, {
+      finger: fingerOf(watchDir, relName, st.mtimeMs, st.size),
+      name: relName,
+      dirKey: watchDir,
+      at: new Date().toISOString(),
+      reason: 'AGENT_NOT_LOADED_TIMEOUT',
+    });
+    relayLog(ctx, stateDir, 'warn', `watch-reject target=${relName} dir=${watchDir} reason=AGENT_NOT_LOADED_TIMEOUT`);
+    return true;
   }
 
   function deliver(relName, state, reason) {
@@ -1929,6 +1999,8 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
       });
       log(ctx, 'info', `[${PLUGIN_NAME}] 已投递 → ${finalResolved.id}（${label}，文件=${full}，触发=${reason}）`);
       relayLog(ctx, stateDir, 'info', `注入身份 from=${from.fromText} to=${id8}|${title}|${kind}`);
+      // CARD-REL-10W-01：既有「注入身份」行不带件名，无法按件归属；新增独立行型，不改旧字段语义。
+      relayLog(ctx, stateDir, 'info', `deliver-file dir=${watchDir} file=${path.basename(relName)} sessionId=${finalResolved.id}`);
       if (from.conflict) {
         relayLog(ctx, stateDir, 'warn', `身份冲突 relName=${path.basename(relName)} stub=${from.stubFrom} watch=${from.watchFrom}`);
       }
@@ -2080,8 +2152,27 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
     dispose();
     return null;
   }
+  // CARD-REL-10W-01（admin 裁定 B）：21s 启动窗口外目标会话仍可能未加载（懒加载）。
+  // 只在「目录里确有未投件」时启动长退避重试；加载成功或件清空即停，上限 30 分钟，
+  // 耗尽逐件写 rejected 留痕（判据要求：投出或显式拒收，不得无痕滞留）。
+  const stateOfFile = (rel) => {
+    try { const st = fs.statSync(path.join(watchDir, rel)); return { size: st.size, mtimeMs: st.mtimeMs }; } catch { return null; }
+  };
+  const isPendingFile = (rel) => {
+    const st = stateOfFile(rel);
+    if (!st) return false;
+    if (isFailedSnapshot(rel, st)) return false;
+    if (isRejectedSnapshot(rel, st)) return false;
+    return dedupeVerdict(ctx, stateDir, watchDir, rel, st) === null;
+  };
+  const hasPendingFiles = () => listFiles().some(isPendingFile);
   // 停机期间留下的文件：启动后扫一遍，只捞 mtime 晚于该 dir 最后一次成功投递的文件。
-  for (const rel of listFiles()) consider(rel, true);
+  // 顺手记下「启动时确有未投件」，供长退避只在该有事可做时启动（不额外多扫一次目录）。
+  let pendingAtLoad = false;
+  for (const rel of listFiles()) {
+    if (!pendingAtLoad && isPendingFile(rel)) pendingAtLoad = true;
+    consider(rel, true);
+  }
   // P11：加载时解析不到 ⇒ 按 RETRY_DELAYS_MS 有限重扫（最多 3 次、21s 窗口内），成功即投。
   if (!atLoad.ok) {
     rescans = scheduleStartupRescans({
@@ -2090,6 +2181,24 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
       rescanOnce: () => { for (const rel of listFiles()) consider(rel, true); },
       logOnce: (n, result) => relayLog(ctx, stateDir, 'info', `[${PLUGIN_NAME}] rescan#${n} dir=${watchDir} result=${result}`),
     });
+    if (pendingAtLoad) {
+      backlogs = scheduleBacklogRetries({
+        dir: watchDir,
+        describeOnce: () => describeTargetNow(ctx, target).ok,
+        rescanOnce: () => { for (const rel of listFiles()) consider(rel, true); },
+        hasPending: hasPendingFiles,
+        onExhausted: () => {
+          let rejected = 0;
+          for (const rel of listFiles()) {
+            if (!isPendingFile(rel)) continue;
+            if (rejectUnloaded(rel)) rejected += 1;
+          }
+          log(ctx, 'warn', `[${PLUGIN_NAME}] ${label} 长退避 30 分钟仍解析不到目标，已拒收 ${rejected} 件（dir=${watchDir}）`);
+          relayLog(ctx, stateDir, 'warn', `[${PLUGIN_NAME}] retry-exhausted dir=${watchDir} rejected=${rejected}`);
+        },
+        logOnce: (n, result) => relayLog(ctx, stateDir, 'info', `[${PLUGIN_NAME}] retry#${n} dir=${watchDir} result=${result}`),
+      });
+    }
   }
   const resolvedText = atLoad.ok
     ? `解析到 ${atLoad.id}（${atLoad.title}）`

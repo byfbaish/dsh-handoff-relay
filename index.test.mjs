@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, scheduleStartupRescans, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
+import { apply, scheduleStartupRescans, scheduleBacklogRetries, parseWatchesFromYml, replaceWatchesInYml, writeWatchesToYml, Config, PROBE_ROUTE_PATH, probePath, handleProbeRequest, RELAY_TOOL_NAME, registerRelayTool, buildRelayToolFile, stripRelayNotice, resolveReplyTo, createRelayToolHandler, readReplyIndex, appendReplyIndex, mintMsgId, parseMsgId, shortIdOf, lookupReply, parseRelayBlockMeta } from './index.js';
 import { describeSourceBySession } from './identity.js';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -1911,6 +1911,54 @@ const p9WithProfile = (root) => {
       'rescan#2 result=not-found',
       'rescan#3 result=not-found',
     ]);
+  });
+}
+
+// 2b) CARD-REL-10W-01 长退避重试：加载即停 / 件清空即停 / 耗尽只拒收一次
+{
+  const runPlan = ({ resolvedAt = 99, pendingAt = 99, delays = [1, 2, 3] } = {}) => {
+    const timers = [];
+    const lines = [];
+    let scans = 0;
+    let exhausted = 0;
+    const handle = scheduleBacklogRetries({
+      dir: 'D:\\demo',
+      delays,
+      describeOnce: () => { scans += 1; return scans >= resolvedAt; },
+      hasPending: () => scans < pendingAt,
+      onExhausted: () => { exhausted += 1; },
+      logOnce: (n, result) => lines.push(`retry#${n} ${result}`),
+      rescanOnce: () => lines.push('rescan-once'),
+      setTimer: (fn) => { timers.push(fn); return fn; },
+      clearTimer: () => {},
+      now: () => 0,
+    });
+    for (const fn of timers) fn();      // done 置位后的回调直接返回
+    return { lines, exhausted, handle };
+  };
+  check('REL-10W 长退避第 1 次即加载：rescan 一次 + retry#1 resolved，后续不再重试', () => {
+    const c = runPlan({ resolvedAt: 1 });
+    assert.deepEqual(c.lines, ['rescan-once', 'retry#1 resolved']);
+    assert.equal(c.exhausted, 0);
+  });
+  check('REL-10W 长退避第 2 次加载：retry#1 not-found 在前、retry#2 resolved 在后', () => {
+    const c = runPlan({ resolvedAt: 2 });
+    assert.deepEqual(c.lines, ['rescan-once', 'retry#1 not-found', 'rescan-once', 'retry#2 resolved']);
+    assert.equal(c.exhausted, 0);
+  });
+  check('REL-10W 件已清空即停：首轮 not-found 后不再重试，也不拒收', () => {
+    const c = runPlan({ pendingAt: 1 });
+    assert.deepEqual(c.lines, ['rescan-once', 'retry#1 not-found']);
+    assert.equal(c.exhausted, 0);
+  });
+  check('REL-10W 三次全败：恰好 3 行 retry#、顺序 1→2→3，耗尽只触发一次拒收', () => {
+    const c = runPlan({});
+    assert.deepEqual(c.lines, [
+      'rescan-once', 'retry#1 not-found',
+      'rescan-once', 'retry#2 not-found',
+      'rescan-once', 'retry#3 not-found',
+    ]);
+    assert.equal(c.exhausted, 1);
   });
 }
 
