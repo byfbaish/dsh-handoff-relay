@@ -49,10 +49,12 @@ export const PROBE_ROUTE_PATH = '/handoff-relay/probe';
 const RETRY_DELAYS_MS = [1000, 5000, 15000];
 const MAX_SCAN_ATTEMPTS = 3;
 const MAX_SCAN_WINDOW_MS = 21000;
-// CARD-REL-10W-01：21s 启动窗口外目标会话仍可能未加载（懒加载）。有积压件时按长退避继续重试，
-// 上限 30 分钟；加载成功或目录清空即停，耗尽逐件写 rejected 留痕。
-const BACKLOG_RETRY_DELAYS_MS = [60000, 120000, 300000, 900000, 1800000];
-const BACKLOG_RETRY_WINDOW_MS = 30 * 60000;
+// CARD-REL-10W-01：21s 启动窗口外目标会话仍可能未加载（懒加载）。有积压件时按 60s 固定节拍重试，
+// 保证「会话加载后 ≤60s 自动补投」；上限 30 分钟（30 次），加载成功或目录清空即停，耗尽逐件写 rejected 留痕。
+const BACKLOG_RETRY_INTERVAL_MS = 60000;
+const BACKLOG_RETRY_MAX_ATTEMPTS = 30;
+const BACKLOG_RETRY_DELAYS_MS = Array.from({ length: BACKLOG_RETRY_MAX_ATTEMPTS }, (_, i) => (i + 1) * BACKLOG_RETRY_INTERVAL_MS);
+const BACKLOG_RETRY_WINDOW_MS = BACKLOG_RETRY_MAX_ATTEMPTS * BACKLOG_RETRY_INTERVAL_MS;
 export const SETTINGS_NS = 'dsh-handoff-relay';
 
 // P22b：宿主只为带 .volatile() 的 Config 字段出设置表单，也只接受这些路径写回。
@@ -1325,7 +1327,7 @@ export function scheduleStartupRescans(options) {
 }
 
 /**
- * CARD-REL-10W-01：目标会话未加载时的长退避重试（21s 启动窗口之后的兜底）。
+ * CARD-REL-10W-01：目标会话未加载时的固定节拍重试（21s 启动窗口之后的兜底；默认 60s×30）。
  * 每次到点先问会话是否已加载（describeOnce），再对目录内件重扫一次（rescanOnce 内部会重投）；
  * 「已加载」或「目录里没有待投件」（hasPending()===false）即停；末次仍不成功 → onExhausted()。
  * 总窗口默认 30 分钟。返回 { cancel }。
@@ -2153,7 +2155,7 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
     return null;
   }
   // CARD-REL-10W-01（admin 裁定 B）：21s 启动窗口外目标会话仍可能未加载（懒加载）。
-  // 只在「目录里确有未投件」时启动长退避重试；加载成功或件清空即停，上限 30 分钟，
+  // 只在「目录里确有未投件」时启动 60s 节拍重试（判据：会话加载后 ≤60s 补投）；加载成功或件清空即停，上限 30 分钟，
   // 耗尽逐件写 rejected 留痕（判据要求：投出或显式拒收，不得无痕滞留）。
   const stateOfFile = (rel) => {
     try { const st = fs.statSync(path.join(watchDir, rel)); return { size: st.size, mtimeMs: st.mtimeMs }; } catch { return null; }
@@ -2193,7 +2195,7 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
             if (!isPendingFile(rel)) continue;
             if (rejectUnloaded(rel)) rejected += 1;
           }
-          log(ctx, 'warn', `[${PLUGIN_NAME}] ${label} 长退避 30 分钟仍解析不到目标，已拒收 ${rejected} 件（dir=${watchDir}）`);
+          log(ctx, 'warn', `[${PLUGIN_NAME}] ${label} 重试 30 分钟（60s×30）仍解析不到目标，已拒收 ${rejected} 件（dir=${watchDir}）`);
           relayLog(ctx, stateDir, 'warn', `[${PLUGIN_NAME}] retry-exhausted dir=${watchDir} rejected=${rejected}`);
         },
         logOnce: (n, result) => relayLog(ctx, stateDir, 'info', `[${PLUGIN_NAME}] retry#${n} dir=${watchDir} result=${result}`),
