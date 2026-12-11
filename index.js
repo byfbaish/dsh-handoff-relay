@@ -2208,8 +2208,9 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
     });
   };
   const hasPendingFiles = () => listFiles().some(isPendingFile);
-  // 停机期间留下的文件：启动后扫一遍，只捞 mtime 晚于该 dir 最后一次成功投递的文件。
-  // 顺手记下「启动时确有未投件」，供长退避只在该有事可做时启动（不额外多扫一次目录）。
+  // 停机期间留下的文件：启动后全量扫一遍。**是否待投只看该 digest 有没有投过**（见 isPendingInbox），
+  // 与 mtime 无关——积压件天生早于最后一次投递；不要再用「mtime > lastDeliveredAt」当排除条件（F3 的坑）。
+  // 顺手记下「启动时确有未投件」，供 60s 节拍重试只在该有事可做时启动（不额外多扫一次目录）。
   let pendingAtLoad = false;
   for (const rel of listFiles()) {
     if (!pendingAtLoad && isPendingFile(rel)) pendingAtLoad = true;
