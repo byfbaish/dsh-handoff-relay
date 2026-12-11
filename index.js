@@ -575,11 +575,12 @@ function skipDuplicate(ctx, stateDir, watchDir, relName, verdict) {
 }
 
 /**
- * 启动扫描基准：mtime 是否晚于该 dir 最后一次成功投递。
- * CARD-REL-10W-01 F3 后此值**只用于日志说明**，不再作为排除待投件的依据——
+ * 返回「该件 mtime 是否晚于本 dir 最后一次成功投递」。
+ * CARD-REL-10W-01 F3 后它**只决定要不要记一行说明性日志**，不参与是否投递的判断——
  * 积压件天生早于最后一次投递，是否待投一律由 dedupe digest 判定（见 isPendingInbox）。
+ * 名字按真实作用取：它回答「新不新」，不回答「该不该投」——不要再拿它当启动扫描过滤器。
  */
-function isStartupNew(ctx, stateDir, watchDir, relName, state, onFirstRun) {
+function isNewerThanLastDelivery(ctx, stateDir, watchDir, relName, state, onFirstRun) {
   const reg = loadDedupeRegistry(ctx, stateDir);
   const bucket = dirEntriesOf(reg, watchDir);
   if (!bucket) {
@@ -2143,7 +2144,7 @@ function startWatch(ctx, cfg, watchDir, target, label, judge, mode, atLoad, deli
       skipDuplicate(ctx, stateDir, watchDir, relName, verdict);
       return;
     }
-    if (startup && !isStartupNew(ctx, stateDir, watchDir, relName, { size: st.size, mtimeMs: st.mtimeMs }, () => {
+    if (startup && !isNewerThanLastDelivery(ctx, stateDir, watchDir, relName, { size: st.size, mtimeMs: st.mtimeMs }, () => {
       if (firstRunNoted) return;
       firstRunNoted = true;
       relayLog(ctx, stateDir, 'info', `[${PLUGIN_NAME}] 去重表无 ${watchDir} 记录，首次运行全部视为新`);
